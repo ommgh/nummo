@@ -30,7 +30,7 @@ export function SocialButtons({ next }: { next: string }) {
           </Button>
         )}
       </div>
-      <div className="my-6 flex items-center gap-3 text-[11px] text-muted-foreground uppercase tracking-widest">
+      <div className="my-6 flex items-center gap-3 text-xs text-muted-foreground">
         <span className="h-px flex-1 bg-border" />
         or
         <span className="h-px flex-1 bg-border" />

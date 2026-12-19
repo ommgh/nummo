@@ -80,7 +80,7 @@ export function CustomersPage() {
                       <div className="flex flex-wrap gap-1.5">
                         {c.plans.length === 0 &&
                           (isWalletCustomer(c.id) ? (
-                            <span className="label-mono inline-flex items-center rounded-full bg-iris px-2 py-0.5 text-[10px] text-ink">Agent · pays per request</span>
+                            <span className="caption font-medium inline-flex items-center rounded-md bg-lavender-200 px-2 py-0.5 text-[10px] text-plum dark:bg-lavender/25 dark:text-lavender-300">Agent · pays per request</span>
                           ) : (
                             <span className="text-muted-foreground text-xs">none</span>
                           ))}

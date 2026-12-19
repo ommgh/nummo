@@ -29,10 +29,10 @@ export function AppSidebar({ pathname }: { pathname: string }) {
       <SidebarHeader className="h-14 justify-center border-b px-2">
         <SidebarMenuButton asChild size="lg" tooltip="nummo">
           <Link to="/dashboard">
-            <LogoMark className="size-5 shrink-0" />
+            <LogoMark className="size-6 shrink-0" tone="volt" />
             <span className="flex min-w-0 flex-col leading-tight">
-              <span className="font-semibold text-[15px] text-foreground! tracking-[-0.03em]">nummo</span>
-              <span className="label-mono truncate text-[10px] text-muted-foreground!">{session.org?.name}</span>
+              <span className="font-bold font-wide text-[15px] text-foreground! tracking-[-0.045em]">nummo</span>
+              <span className="caption font-medium truncate text-[10px] text-muted-foreground!">{session.org?.name}</span>
             </span>
           </Link>
         </SidebarMenuButton>

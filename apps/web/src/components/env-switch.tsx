@@ -9,18 +9,18 @@ export function EnvSwitch() {
     <button
       aria-pressed={env === value}
       className={cn(
-        "flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[10.5px] uppercase tracking-[0.08em] transition-colors",
-        env === value ? (value === "live" ? "bg-cobalt text-white" : "bg-marigold text-ink") : "text-muted-foreground hover:text-foreground",
+        "flex items-center gap-1.5 rounded-md px-3 py-1 font-medium text-xs transition-colors",
+        env === value ? (value === "live" ? "bg-primary text-primary-foreground" : "bg-volt text-plum") : "text-muted-foreground hover:text-foreground",
       )}
       onClick={() => setEnv(value)}
       type="button"
     >
-      <span className={cn("size-1.5", env === value ? "bg-current" : value === "live" ? "bg-cobalt" : "bg-marigold")} />
+      <span className={cn("size-1.5 rounded-[2px]", env === value ? "bg-current" : value === "live" ? "bg-primary" : "bg-volt")} />
       {label}
     </button>
   );
   return (
-    <div aria-label="Environment" className="flex rounded-full border p-0.5" role="group">
+    <div aria-label="Environment" className="flex rounded-lg border p-0.5" role="group">
       {option("test", "Test")}
       {option("live", "Live")}
     </div>

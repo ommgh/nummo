@@ -14,7 +14,7 @@ function highlight(code: string) {
   while ((m = re.exec(code))) {
     if (m.index > last) out.push(code.slice(last, m.index));
     const [t, comment, str, num, fn, word] = m;
-    const cls = comment ? "text-muted-foreground" : str ? "text-lime" : num ? "text-tangerine" : fn ? "text-[#7aa5ff]" : word && KEYWORDS.has(word) ? "text-iris" : "";
+    const cls = comment ? "text-muted-foreground" : str ? "text-volt" : num ? "text-mist-300" : fn ? "text-mist-400" : word && KEYWORDS.has(word) ? "text-lavender-500" : "";
     out.push(cls ? <span className={cls} key={i++}>{t}</span> : <Fragment key={i++}>{t}</Fragment>);
     last = m.index + t.length;
   }
@@ -27,15 +27,15 @@ export function CodeWindow({ tabs, className }: { tabs: { name: string; code: st
   const [copied, setCopied] = useState(false);
   const tab = tabs[active]!;
   return (
-    <div className={cn("dark grain grain-soft overflow-hidden bg-background text-left text-foreground", className)}>
+    <div className={cn("dark overflow-hidden bg-background text-left text-foreground", className)}>
       <div className="flex items-center justify-between border-b pr-2">
         <div className="flex" role="tablist">
           {tabs.map((t, i) => (
             <button
               aria-selected={i === active}
               className={cn(
-                "border-r px-4 py-3 font-mono text-[11px] uppercase tracking-[0.08em] transition-colors",
-                i === active ? "bg-card text-foreground shadow-[inset_0_-2px_0_var(--color-marigold)]" : "text-muted-foreground hover:text-foreground",
+                "border-r px-4 py-3 font-mono text-[11px] tracking-[0.02em] transition-colors",
+                i === active ? "bg-card text-foreground shadow-[inset_0_-2px_0_var(--color-volt)]" : "text-muted-foreground hover:text-foreground",
               )}
               key={t.name}
               onClick={() => setActive(i)}
@@ -56,7 +56,7 @@ export function CodeWindow({ tabs, className }: { tabs: { name: string; code: st
           }}
           type="button"
         >
-          {copied ? <CheckIcon className="size-4 text-lime" /> : <CopyIcon className="size-4" />}
+          {copied ? <CheckIcon className="size-4 text-volt" /> : <CopyIcon className="size-4" />}
         </button>
       </div>
       <pre className="overflow-x-auto p-5 font-mono text-[12.5px] leading-relaxed md:p-6">

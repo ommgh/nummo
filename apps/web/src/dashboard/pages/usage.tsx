@@ -27,7 +27,7 @@ export function UsagePage() {
             <div className="grid grid-cols-2 gap-px border bg-border md:grid-cols-3 xl:grid-cols-6">
               {data.features.map((f) => (
                 <button
-                  className={cn("bg-background p-4 text-left transition-colors hover:bg-muted/30", feature === f.featureId && "bg-muted/40 shadow-[inset_0_-3px_0_var(--color-cobalt)]")}
+                  className={cn("bg-background p-4 text-left transition-colors hover:bg-muted/30", feature === f.featureId && "bg-muted/40 shadow-[inset_0_-3px_0_var(--primary)]")}
                   key={f.featureId}
                   onClick={() => setParams(feature === f.featureId ? {} : { feature: f.featureId })}
                   type="button"

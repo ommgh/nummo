@@ -1,39 +1,66 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/geist";
+@import "@fontsource-variable/archivo/wdth.css";
 @import "@fontsource-variable/geist-mono";
 
 @custom-variant dark (&:is(.dark *));
 
-/*
- * nummo, second edition.
- *
- * Warm paper and charcoal ink, with five flat signal colours: cobalt,
- * tangerine, marigold, iris and moss. Colour arrives in solid blocks and
- * beams, never in gradients. Everything carries a fine film grain.
- * Geist for words, Geist Mono for labels, numbers and code.
- *
- * Light (paper) is the default. Any element with `.dark` flips its subtree
- * to ink, which is how the website alternates panels and how the sidebar
- * stays dark in a light dashboard.
- */
 @theme inline {
-    --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+    --font-sans: 'Archivo Variable', ui-sans-serif, system-ui, sans-serif;
     --font-mono: 'Geist Mono Variable', ui-monospace, SFMono-Regular, monospace;
     --font-heading: var(--font-sans);
     --font-display: var(--font-sans);
 
-    --color-ink: #1b1a19;
-    --color-ink-2: #121212;
-    --color-paper: #f2efe9;
-    --color-paper-2: #e8e4dc;
-    --color-cobalt: #1764ff;
-    --color-tangerine: #ff5a1f;
-    --color-marigold: #ffae0a;
-    --color-iris: #9b6dff;
-    --color-moss: #4d6a3a;
-    --color-lime: #a9cf45;
+    /* Five ramps, sampled from the brand guide. 600 is the base swatch. */
+    --color-plum-100: #e5dae0;
+    --color-plum-200: #d5c1cd;
+    --color-plum-300: #bb9bb0;
+    --color-plum-400: #9b6a87;
+    --color-plum-500: #78385d;
+    --color-plum-600: #550636;
+    --color-plum-700: #430429;
+    --color-plum-800: #30021e;
+    --color-plum-900: #1f0113;
+    --color-plum: #550636;
+    --color-berry: #78385d;
+
+    --color-volt-100: #fbffe4;
+    --color-volt-200: #f7ffd0;
+    --color-volt-300: #f3ffb5;
+    --color-volt-400: #edff8f;
+    --color-volt-500: #e7ff69;
+    --color-volt-600: #e1ff45;
+    --color-volt: #e1ff45;
+
+    --color-lavender-100: #f2f0fe;
+    --color-lavender-200: #e9e5ff;
+    --color-lavender-300: #dbd4fe;
+    --color-lavender-400: #c9bffe;
+    --color-lavender-500: #b7a9ff;
+    --color-lavender-600: #a695ff;
+    --color-lavender-700: #9070d3;
+    --color-lavender-800: #754cb2;
+    --color-lavender: #a695ff;
+
+    --color-ink-100: #dedfd9;
+    --color-ink-200: #c8c9c1;
+    --color-ink-300: #a7a99b;
+    --color-ink-400: #7b7f68;
+    --color-ink-500: #4f5436;
+    --color-ink-600: #232905;
+    --color-ink: #232905;
+
+    --color-mist-100: #e7eefe;
+    --color-mist-200: #d6e4fe;
+    --color-mist-300: #bdd5fb;
+    --color-mist-400: #9dc0fa;
+    --color-mist-500: #7caaf8;
+    --color-mist-600: #5d95f6;
+    --color-mist: #5d95f6;
+
+    --color-paper: #ffffff;
+    --color-haze: #f2f0fe;
 
     --color-success: var(--success);
     --color-warning: var(--warning);
@@ -78,84 +105,99 @@
     --animate-marquee: marquee 40s linear infinite;
     --animate-flow: flow 2.4s linear infinite;
     --animate-float: float 6s ease-in-out infinite;
+    --animate-bob: bob 3.2s ease-in-out infinite;
     @keyframes marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
     @keyframes flow { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
     @keyframes float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+    @keyframes bob { 0%, 100% { transform: translateY(0) rotate(0); } 50% { transform: translateY(-4px) rotate(-2deg); } }
 }
 
+/*
+ * nummo, third edition: plum and volt.
+ *
+ * Plum and Volt lead every layout. Lavender, Berry and Mist support them;
+ * Ink is reserved for type. Surfaces are white sheets and lavender haze, laid
+ * on a lavender frame and drawn over with thin construction lines. Colour is
+ * flat; depth comes from isometric pictograms, not gradients or grain.
+ * Archivo throughout, set wide (112.5%) for headings; Geist Mono for code.
+ *
+ * Light is the default. Any element with `.dark` flips its subtree to deep
+ * plum, which is how the code windows and the dashboard's dark mode work.
+ */
 :root {
-    --background: #f2efe9;
-    --foreground: #1b1a19;
-    --card: #f8f6f2;
-    --card-foreground: #1b1a19;
-    --popover: #fbfaf7;
-    --popover-foreground: #1b1a19;
-    --primary: #1764ff;
+    --background: #ffffff;
+    --foreground: #232905;
+    --card: #ffffff;
+    --card-foreground: #232905;
+    --popover: #ffffff;
+    --popover-foreground: #232905;
+    --primary: #550636;
     --primary-foreground: #ffffff;
-    --secondary: #e8e4dc;
-    --secondary-foreground: #1b1a19;
-    --muted: #e8e4dc;
-    --muted-foreground: #6b665d;
-    --accent: #e4ddcf;
-    --accent-foreground: #1b1a19;
-    --destructive: #d93a12;
-    --success: #3d7a2c;
-    --warning: #a86800;
-    --border: rgb(27 26 25 / 0.14);
-    --input: rgb(27 26 25 / 0.2);
-    --ring: #1764ff;
-    --chart-1: #1764ff;
-    --chart-2: #ff5a1f;
-    --chart-3: #ffae0a;
-    --chart-4: #9b6dff;
-    --chart-5: #4d6a3a;
-    --radius: 0rem;
-    --grain-opacity: 0.07;
-    --sidebar: #1b1a19;
-    --sidebar-foreground: #f2efe9;
-    --sidebar-primary: #1764ff;
-    --sidebar-primary-foreground: #ffffff;
-    --sidebar-accent: #2a2927;
-    --sidebar-accent-foreground: #f2efe9;
-    --sidebar-border: rgb(242 239 233 / 0.1);
-    --sidebar-ring: #1764ff;
+    --secondary: #f2f0fe;
+    --secondary-foreground: #550636;
+    --muted: #f2f0fe;
+    --muted-foreground: #696d55;
+    --accent: #e9e5ff;
+    --accent-foreground: #550636;
+    --destructive: #c4264e;
+    --success: #3f7a14;
+    --warning: #9a6200;
+    --border: #e6e2f6;
+    --input: #d8d1f2;
+    --ring: #a695ff;
+    --chart-1: #550636;
+    --chart-2: #a695ff;
+    --chart-3: #5d95f6;
+    --chart-4: #9b6a87;
+    --chart-5: #7b7f68;
+    --radius: 0.625rem;
+    --guide: rgb(166 149 255 / 0.55);
+    --sidebar: #550636;
+    --sidebar-foreground: #ffffff;
+    --sidebar-primary: #e1ff45;
+    --sidebar-primary-foreground: #550636;
+    --sidebar-accent: #6b1b4b;
+    --sidebar-accent-foreground: #ffffff;
+    --sidebar-border: rgb(255 255 255 / 0.12);
+    --sidebar-ring: #e1ff45;
 }
 
 .dark {
-    --background: #1b1a19;
-    --foreground: #f2efe9;
-    --card: #222120;
-    --card-foreground: #f2efe9;
-    --popover: #262523;
-    --popover-foreground: #f2efe9;
-    --primary: #2f74ff;
-    --primary-foreground: #ffffff;
-    --secondary: #2a2927;
-    --secondary-foreground: #f2efe9;
-    --muted: #2a2927;
-    --muted-foreground: #a39e94;
-    --accent: #33312e;
-    --accent-foreground: #f2efe9;
-    --destructive: #ff6a3d;
-    --success: #a9cf45;
-    --warning: #ffb726;
-    --border: rgb(242 239 233 / 0.12);
-    --input: rgb(242 239 233 / 0.16);
-    --ring: #5a8fff;
-    --chart-1: #2f74ff;
-    --chart-2: #ff5a1f;
-    --chart-3: #ffae0a;
-    --chart-4: #9b6dff;
-    --chart-5: #a9cf45;
-    --grain-opacity: 0.12;
-    --sidebar: #141413;
-    --sidebar-foreground: #f2efe9;
-    --sidebar-primary: #2f74ff;
-    --sidebar-primary-foreground: #ffffff;
-    --sidebar-accent: #252422;
-    --sidebar-accent-foreground: #f2efe9;
-    --sidebar-border: rgb(242 239 233 / 0.09);
-    --sidebar-ring: #5a8fff;
+    --background: #22010f;
+    --foreground: #fbf8ff;
+    --card: #2d0318;
+    --card-foreground: #fbf8ff;
+    --popover: #35041d;
+    --popover-foreground: #fbf8ff;
+    --primary: #e1ff45;
+    --primary-foreground: #550636;
+    --secondary: #3d0724;
+    --secondary-foreground: #fbf8ff;
+    --muted: #3d0724;
+    --muted-foreground: #c6a9bb;
+    --accent: #4a0d2e;
+    --accent-foreground: #fbf8ff;
+    --destructive: #ff6f8e;
+    --success: #e1ff45;
+    --warning: #ffcf5a;
+    --border: rgb(255 255 255 / 0.11);
+    --input: rgb(255 255 255 / 0.16);
+    --ring: #b7a9ff;
+    --chart-1: #e1ff45;
+    --chart-2: #b7a9ff;
+    --chart-3: #7caaf8;
+    --chart-4: #d5c1cd;
+    --chart-5: #a7a99b;
+    --guide: rgb(255 255 255 / 0.22);
+    /* The sidebar carries `.dark` in both modes, so these are its only values: brand plum. */
+    --sidebar: #550636;
+    --sidebar-foreground: #ffffff;
+    --sidebar-primary: #e1ff45;
+    --sidebar-primary-foreground: #550636;
+    --sidebar-accent: rgb(255 255 255 / 0.1);
+    --sidebar-accent-foreground: #ffffff;
+    --sidebar-border: rgb(255 255 255 / 0.12);
+    --sidebar-ring: #e1ff45;
 }
 
 @layer base {
@@ -165,7 +207,6 @@
   html {
     @apply font-sans;
     color-scheme: light;
-    font-feature-settings: "ss01", "cv11";
   }
   html.dark {
     color-scheme: dark;
@@ -173,16 +214,12 @@
   body {
     @apply bg-background text-foreground antialiased;
   }
-  /* Film grain over the whole page. Static, so it costs one composited layer. */
-  body::after {
-    content: "";
-    position: fixed;
-    inset: 0;
-    z-index: 2147483000;
-    pointer-events: none;
-    background-image: var(--grain-url);
-    background-size: 200px 200px;
-    opacity: var(--grain-opacity);
+  /* Headings run wide, like the guide's titles. */
+  h1, h2 {
+    font-stretch: 112.5%;
+  }
+  h3 {
+    font-stretch: 106%;
   }
   code, kbd, pre, samp {
     @apply font-mono;
@@ -191,54 +228,57 @@
     cursor: pointer;
   }
   ::selection {
-    background: var(--color-marigold);
-    color: var(--color-ink);
+    background: var(--color-volt);
+    color: var(--color-plum);
   }
-}
-
-:root {
-  /* Monochrome fractal noise; black specks with alpha, so it reads on paper and on ink. */
-  --grain-url: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1.6 1.25'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)'/%3E%3C/svg%3E");
-  /* The same noise as light specks, for colour blocks. */
-  --grain-light-url: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1.7 -0.95'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
 @layer utilities {
-  /* Heavier grain for solid colour blocks: dark and light specks both. */
-  .grain {
-    position: relative;
-    isolation: isolate;
+  /* Wide display setting for big type and the wordmark. */
+  .font-wide {
+    font-stretch: 112.5%;
   }
-  .grain::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    pointer-events: none;
-    background-image: var(--grain-url), var(--grain-light-url);
-    background-size: 180px 180px, 240px 240px;
-    opacity: 0.16;
+  .font-wider {
+    font-stretch: 125%;
   }
-  .grain-soft::before {
-    opacity: 0.1;
-  }
-  /* Small uppercase mono label, the system's "tag" voice. */
+  /* Small uppercase mono label: the voice for technical tags. */
   .label-mono {
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.2;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
+  }
+  /* The guide's small sentence-case caption: "Last updated a month ago". */
+  .caption {
+    font-size: 12px;
+    line-height: 1.35;
+    letter-spacing: -0.005em;
+  }
+  /* The construction grid from the guide's cover. */
+  .blueprint {
+    background-image:
+      linear-gradient(to right, var(--guide) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--guide) 1px, transparent 1px);
+    background-size: 28px 28px;
+  }
+  .blueprint-lg {
+    background-size: 56px 56px;
+  }
+  /* Dashed construction lines, for column rails and clearance guides. */
+  .guide-x {
+    background-image: linear-gradient(to right, var(--guide) 50%, transparent 50%);
+    background-size: 8px 1px;
+    background-repeat: repeat-x;
+  }
+  .guide-y {
+    background-image: linear-gradient(to bottom, var(--guide) 50%, transparent 50%);
+    background-size: 1px 8px;
+    background-repeat: repeat-y;
   }
   .dot-grid {
     background-image: radial-gradient(currentColor 1px, transparent 1.4px);
     background-size: 14px 14px;
-  }
-  .perspective-grid {
-    background-image:
-      linear-gradient(to right, color-mix(in oklab, currentColor 14%, transparent) 1px, transparent 1px),
-      linear-gradient(to bottom, color-mix(in oklab, currentColor 14%, transparent) 1px, transparent 1px);
-    background-size: 56px 56px;
   }
 }
 

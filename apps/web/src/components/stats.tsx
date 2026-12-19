@@ -4,7 +4,7 @@ import type { Overview } from "@/lib/types";
 import { usdc } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
-const SWATCH = ["bg-cobalt", "bg-tangerine", "bg-marigold", "bg-iris"];
+const SWATCH = ["bg-plum dark:bg-volt", "bg-lavender", "bg-mist", "bg-berry dark:bg-plum-300"];
 
 export function DashboardStats({ o }: { o: Overview }) {
   const stats = [
@@ -25,13 +25,13 @@ export function DashboardStats({ o }: { o: Overview }) {
       {stats.map((s, i) => (
         <DashboardCard key={s.label}>
           <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle className="label-mono flex items-center gap-2 font-normal text-muted-foreground">
-              <span className={cn("size-2", SWATCH[i])} />
+            <CardTitle className="caption font-medium flex items-center gap-2 font-normal text-muted-foreground">
+              <span className={cn("size-2 rounded-[2px]", SWATCH[i])} />
               {s.label}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-row items-baseline gap-1.5">
-            <p className="font-medium text-4xl tabular-nums tracking-[-0.04em]">{s.value}</p>
+            <p className="font-medium font-wide text-4xl tabular-nums tracking-[-0.045em]">{s.value}</p>
             {s.unit && <span className="font-mono text-[11px] text-muted-foreground tracking-wide">{s.unit}</span>}
           </CardContent>
           <CardFooter className={cn("gap-1 rounded-none bg-card text-[13px] text-muted-foreground", s.bad && "text-destructive")}>{s.foot}</CardFooter>

@@ -30,7 +30,7 @@ export function NavUser() {
         <button aria-label="Account" className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <Avatar className="size-8">
             {user.image && <AvatarImage src={user.image} />}
-            <AvatarFallback className="bg-marigold font-semibold text-ink">{initials}</AvatarFallback>
+            <AvatarFallback className="bg-volt font-semibold text-plum">{initials}</AvatarFallback>
           </Avatar>
         </button>
       </DropdownMenuTrigger>
@@ -39,7 +39,7 @@ export function NavUser() {
           <DropdownMenuLabel className="pointer-events-none">
             <div className="font-medium text-foreground">{user.name}</div>
             <div className="truncate text-muted-foreground text-xs">{user.email}</div>
-            <div className="mt-1 text-[10px] text-muted-foreground uppercase tracking-wider">
+            <div className="mt-1 text-[11px] text-muted-foreground">
               {session.org?.name} · {session.org?.role}
             </div>
           </DropdownMenuLabel>

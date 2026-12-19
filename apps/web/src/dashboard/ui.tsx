@@ -11,7 +11,7 @@ export function PageHeader({ title, description, actions }: { title: ReactNode; 
   return (
     <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
       <div className="min-w-0 space-y-2">
-        <h1 className="font-medium text-3xl tracking-[-0.035em] md:text-4xl">{title}</h1>
+        <h1 className="font-medium text-3xl tracking-[-0.04em] md:text-4xl">{title}</h1>
         {description && <p className="max-w-2xl text-pretty text-muted-foreground text-sm">{description}</p>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
@@ -47,14 +47,14 @@ export function StatusBadge({ status, className }: { status: string; className?:
       className={cn(
         "gap-1.5 border-none font-normal lowercase",
         tone === "ok" && "bg-success/12 text-success",
-        tone === "warn" && "bg-marigold/25 text-warning",
-        tone === "bad" && "bg-tangerine/15 text-destructive",
+        tone === "warn" && "bg-volt/40 text-warning dark:bg-volt/15",
+        tone === "bad" && "bg-destructive/10 text-destructive",
         tone === "muted" && "bg-muted text-muted-foreground",
         className,
       )}
       variant="secondary"
     >
-      <span className="size-1.5 bg-current" />
+      <span className="size-1.5 rounded-full bg-current" />
       {status.replace(/_/g, " ")}
     </Badge>
   );
@@ -136,8 +136,8 @@ export function EmptyNote({ title, children, icon }: { title: string; children?:
   return (
     <div className="flex flex-col items-center justify-center gap-2 px-6 py-14 text-center">
       {icon && (
-        <div className="relative mb-2 grid size-12 place-items-center border bg-card text-foreground [&_svg]:size-5">
-          <span className="absolute -top-1 -right-1 size-2.5 bg-marigold" />
+        <div className="relative mb-2 grid size-12 place-items-center rounded-[30%] bg-haze text-plum dark:bg-muted dark:text-volt [&_svg]:size-5">
+          <svg aria-hidden className="absolute -top-1.5 -right-1.5 size-3.5 text-volt drop-shadow-[0_0_0.5px_var(--color-plum)]" viewBox="0 0 20 20"><path d="M10 0Q12 8 20 10Q12 12 10 20Q8 12 0 10Q8 8 10 0Z" fill="currentColor" /></svg>
           {icon}
         </div>
       )}

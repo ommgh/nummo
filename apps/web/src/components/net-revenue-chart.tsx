@@ -9,13 +9,13 @@ import { dayLabel, usdc } from "@/lib/format";
 
 const chartConfig = { amount: { label: "USDC", color: "var(--chart-1)" } } satisfies ChartConfig;
 
-/** A flat bar with a marigold cap. */
+/** A flat bar with a volt cap. */
 function CappedBar(props: React.SVGProps<SVGRectElement>) {
   const { fill, x = 0, y = 0, width = 0, height = 0 } = props;
   return (
     <>
       <rect fill={fill} height={height} stroke="none" width={width} x={x} y={y} />
-      {Number(height) > 0 && <rect fill="var(--color-marigold)" height={Math.min(3, Number(height))} stroke="none" width={width} x={x} y={y} />}
+      {Number(height) > 0 && <rect fill="var(--color-volt)" height={Math.min(3, Number(height))} stroke="none" width={width} x={x} y={y} />}
     </>
   );
 }
@@ -27,7 +27,7 @@ export function NetRevenueChart({ o }: { o: Overview }) {
       <CardHeader className="gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>Collected</CardTitle>
-          <Badge className="border-none bg-cobalt text-white" variant="secondary">
+          <Badge className="border-none bg-primary text-primary-foreground" variant="secondary">
             {usdc(o.collected30d)} USDC
           </Badge>
         </div>

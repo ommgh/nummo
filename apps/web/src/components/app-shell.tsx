@@ -16,7 +16,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <SidebarInset>
         <AppHeader pathname={pathname} />
         {env === "test" && (
-          <div className="label-mono grain border-b bg-marigold px-4 py-1.5 text-center text-[10.5px] text-ink md:px-6">
+          <div className="caption font-medium border-b bg-volt px-4 py-1.5 text-center text-xs text-plum md:px-6">
             Test mode: devnet data and devnet USDC. Switch to Live for mainnet.
           </div>
         )}

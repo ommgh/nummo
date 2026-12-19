@@ -14,15 +14,15 @@ export function LatestChange() {
       )}
     >
       <div aria-hidden className="pointer-events-none absolute top-3 right-3 flex gap-1">
-        <span className="size-1.5 bg-cobalt" />
-        <span className="size-1.5 bg-tangerine" />
-        <span className="size-1.5 bg-marigold" />
+        <span className="size-1.5 rounded-[2px] bg-lavender" />
+        <span className="size-1.5 rounded-[2px] bg-mist" />
+        <span className="size-1.5 rounded-[2px] bg-volt" />
       </div>
-      <span className="label-mono text-[10px] text-muted-foreground">Settlement</span>
+      <span className="caption font-medium text-[10px] text-muted-foreground">Settlement</span>
       {s ? (
         <>
           <p className="flex items-center gap-1.5 font-medium text-xs">
-            <span className={cn("size-1.5", env === "live" ? "bg-lime" : "bg-marigold")} />
+            <span className={cn("size-1.5 rounded-[2px]", env === "live" ? "bg-volt" : "bg-lavender")} />
             USDC on Solana {s.network}
           </p>
           <span className="text-[10px] text-muted-foreground">puller {short(s.puller, 6, 4)}</span>

@@ -65,17 +65,17 @@ const escape = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<":
 
 /** A plain message with one button. Inline styles only, since mail clients drop stylesheets. */
 function layout(p: { heading: string; lines: string[]; action: string; url: string; footer: string }): string {
-  const para = (t: string) => `<p style="margin:0 0 16px;font-size:14px;line-height:22px;color:#3a3732">${escape(t)}</p>`;
-  return `<!doctype html><html><body style="margin:0;padding:32px 16px;background:#f2efe9;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  const para = (t: string) => `<p style="margin:0 0 16px;font-size:14px;line-height:22px;color:#4f5436">${escape(t)}</p>`;
+  return `<!doctype html><html><body style="margin:0;padding:32px 16px;background:#f2f0fe;font-family:Archivo,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#f8f6f2;border:1px solid #d6d1c7;border-top:6px solid #1764ff">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#ffffff;border:1px solid #e6e2f6;border-top:6px solid #550636">
 <tr><td style="padding:32px">
-<p style="margin:0 0 24px;font-size:18px;font-weight:700;letter-spacing:-0.5px;color:#1b1a19">nummo</p>
-<h1 style="margin:0 0 16px;font-size:22px;line-height:28px;font-weight:500;letter-spacing:-0.4px;color:#1b1a19">${escape(p.heading)}</h1>
+<p style="margin:0 0 24px;font-size:18px;font-weight:700;letter-spacing:-0.6px;color:#550636"><span style="display:inline-block;width:18px;height:18px;border-radius:5px;background:#550636;vertical-align:-3px;margin-right:6px"></span>nummo</p>
+<h1 style="margin:0 0 16px;font-size:22px;line-height:28px;font-weight:500;letter-spacing:-0.5px;color:#232905">${escape(p.heading)}</h1>
 ${p.lines.map(para).join("\n")}
-<p style="margin:24px 0"><a href="${escape(p.url)}" style="display:inline-block;padding:10px 18px;background:#1764ff;color:#ffffff;text-decoration:none;border-radius:999px;font-size:14px;font-weight:600">${escape(p.action)}</a></p>
-<p style="margin:0 0 8px;font-size:12px;line-height:18px;color:#6b665d">Or paste this link into your browser:<br><span style="word-break:break-all">${escape(p.url)}</span></p>
-<p style="margin:16px 0 0;font-size:12px;line-height:18px;color:#6b665d">${escape(p.footer)}</p>
+<p style="margin:24px 0"><a href="${escape(p.url)}" style="display:inline-block;padding:10px 18px;background:#550636;color:#e1ff45;text-decoration:none;border-radius:10px;font-size:14px;font-weight:600">${escape(p.action)}</a></p>
+<p style="margin:0 0 8px;font-size:12px;line-height:18px;color:#696d55">Or paste this link into your browser:<br><span style="word-break:break-all">${escape(p.url)}</span></p>
+<p style="margin:16px 0 0;font-size:12px;line-height:18px;color:#696d55">${escape(p.footer)}</p>
 </td></tr></table></td></tr></table></body></html>`;
 }
 

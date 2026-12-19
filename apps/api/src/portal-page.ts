@@ -25,16 +25,16 @@ ${BASE_CSS}
   .plan.current { border-color: var(--accent); box-shadow: inset 0 3px 0 var(--accent); }
   .plan .chip { justify-self: start; }
   .plan .price { font-size: 22px; font-weight: 500; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
-  .bar { height: 8px; background: var(--track); border-radius: 0; overflow: hidden; margin: 6px 0 4px; }
+  .bar { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; margin: 6px 0 4px; }
   .bar > span { display: block; height: 100%; background: var(--accent); }
   .usage { display: grid; gap: 14px; }
   .usage .top { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   th, td { text-align: left; padding: 8px 6px; border-top: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font: 400 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-transform: uppercase; border-top: 0; }
+  th { color: var(--muted); font-size: 12px; font-weight: 500; border-top: 0; }
   td.num, th.num { text-align: right; }
   .wallets { display: grid; gap: 8px; margin-top: 12px; }
-  .notice { background: var(--chip); border-left: 3px solid var(--marigold); border-radius: 0; padding: 10px 12px; margin: 12px 0 0; }
+  .notice { background: var(--chip); border-left: 3px solid var(--volt); border-radius: 0; padding: 10px 12px; margin: 12px 0 0; }
   .scroll { overflow-x: auto; }
   @media (max-width: 520px) { dl { grid-template-columns: 1fr; } dd { text-align: left; } }
 </style>

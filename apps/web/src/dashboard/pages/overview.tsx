@@ -8,7 +8,7 @@ import type { ApiKey, Overview, PlanVersion } from "@/lib/types";
 import { useSession } from "@/dashboard/session";
 import { ErrorNote, PageHeader } from "@/dashboard/ui";
 import { cn } from "@/lib/utils";
-import { ConvergeArt } from "@/components/graphics";
+import { Mascot } from "@/components/brand";
 
 export function OverviewPage() {
   const { session, env } = useSession();
@@ -65,25 +65,26 @@ function GettingStarted() {
     { done: false, title: "Charge your first customer", body: "attach() returns a checkout link; the customer signs with their wallet.", href: "https://github.com/ommgh/nummo/blob/master/docs/guide/quickstart.md" },
   ];
   return (
-    <section className="dark grain grain-soft relative mb-6 overflow-hidden border bg-background p-5 text-foreground md:p-7">
+    <section className="dark relative mb-6 overflow-hidden bg-plum p-5 text-foreground md:p-7">
+      <div aria-hidden className="blueprint pointer-events-none absolute inset-y-0 right-0 w-1/2 [mask-image:linear-gradient(90deg,transparent,black)]" />
       <div className="mb-6 flex items-end justify-between gap-6">
         <div>
-          <p className="label-mono flex items-center gap-2 text-muted-foreground">
-            <span className="size-2 bg-marigold" />
+          <p className="caption font-medium flex items-center gap-2 text-muted-foreground">
+            <span className="size-2 rounded-[3px] bg-volt" />
             Getting started
           </p>
           <h2 className="mt-3 font-medium text-3xl tracking-[-0.03em]">Get set up</h2>
           <p className="mt-1 text-muted-foreground text-sm">Four steps from zero to your first on-chain charge. About 30 minutes on devnet.</p>
         </div>
-        <ConvergeArt className="pointer-events-none hidden h-24 w-80 shrink-0 lg:block" />
+        <Mascot body="volt" className="pointer-events-none -my-4 hidden w-32 shrink-0 lg:block" pose="point" />
       </div>
       <ol className="relative grid gap-px border bg-border sm:grid-cols-2 lg:grid-cols-4">
         {steps.map((s, i) => {
           const inner = (
             <>
               <div className="flex items-center gap-2 text-xs">
-                {s.done ? <CheckCircleIcon className="size-4 text-lime" weight="fill" /> : <CircleIcon className="size-4 text-muted-foreground" />}
-                <span className="label-mono text-muted-foreground">Step 0{i + 1}</span>
+                {s.done ? <CheckCircleIcon className="size-4 text-volt" weight="fill" /> : <CircleIcon className="size-4 text-muted-foreground" />}
+                <span className="caption font-medium text-muted-foreground">Step 0{i + 1}</span>
               </div>
               <p className={cn("font-medium text-sm", s.done && "text-muted-foreground line-through")}>{s.title}</p>
               <p className="text-muted-foreground text-xs leading-relaxed">{s.body}</p>

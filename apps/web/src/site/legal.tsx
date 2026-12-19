@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Logo } from "@/components/brand";
-import { Footer } from "./landing";
+import { Footer, Spark } from "./landing";
 
 /**
  * Terms of Service and Privacy Policy for the hosted service.
@@ -28,9 +28,9 @@ function LegalPage({ title, children }: { title: string; children: ReactNode }) 
     window.scrollTo(0, 0);
   }, [title]);
   return (
-    <div className="min-h-svh bg-background font-sans">
-      <header className="border-b">
-        <div className="mx-auto flex max-w-[88rem] items-center justify-between px-4 py-4 md:px-6">
+    <div className="min-h-svh bg-lavender font-sans">
+      <header className="px-3 pt-3 md:px-4 md:pt-4">
+        <div className="mx-auto flex h-16 max-w-[86rem] items-center justify-between bg-paper px-4 md:px-6">
           <Link to="/">
             <Logo />
           </Link>
@@ -44,10 +44,10 @@ function LegalPage({ title, children }: { title: string; children: ReactNode }) 
           </nav>
         </div>
       </header>
-      <main className="mx-auto max-w-[88rem] px-5 py-16 md:px-10 md:py-24">
+      <main className="mx-auto my-3 max-w-[86rem] bg-paper px-5 py-16 md:my-4 md:px-10 md:py-24">
         <article className="mx-auto max-w-2xl">
-          <p className="label-mono flex items-center gap-2 text-muted-foreground">
-            <span className="size-2 bg-cobalt" />
+          <p className="caption flex items-center gap-2 font-medium text-muted-foreground">
+            <Spark className="size-3 text-plum" />
             Effective {LEGAL.effective}
           </p>
           <h1 className="mt-5 font-medium text-4xl tracking-[-0.035em] md:text-6xl">{title}</h1>
