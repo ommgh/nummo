@@ -44,7 +44,7 @@ The [guide](guide/README.md) is for people using nummo: quickstart, pricing conf
 3. M4 is built (see the [M4 results](05-roadmap-and-grant.md#m4-results-2026-11-18)); what is left is two or three design partners integrating on devnet. Possible follow-ups: MPP `session` / x402 `upto` for metered agent calls.
 4. Finish spike S3 (decode program events) when moving the reconciler from polling to events.
 
-No copy of nummo is hosted at the moment: the devnet deployment on Railway was taken down. [guide/deploy.md](guide/deploy.md) says how to run one.
+No copy of nummo is hosted at the moment: the devnet deployment on Railway is paused. [guide/deploy.md](guide/deploy.md) says how to run one.
 
 Done on 2026-12-25, tested against `FakeChain` only: agents buy credits with one x402 or MPP payment and spend them with a budgeted spend key or a wallet signature; an agent sandbox, an MCP server, `/openapi.json` and `/skill.md`; autopay charges, trials and discount codes; an Agents page, spend keys and a webhook log in the dashboard; fixes from an audit of the money paths; CI. See [06-readiness.md](06-readiness.md).
 

@@ -380,10 +380,10 @@ describe("webhooks", () => {
       return new Response("ok");
     };
     // Outbox rows are timestamped by Postgres, so dispatch runs on wall-clock time.
-    await dispatchWebhooks(db, { now: new Date(), fetch: stub });
+    await dispatchWebhooks(db, { now: new Date(Date.now() + 1000), fetch: stub });
     expect(failed).toBeGreaterThan(0);
     fail = false;
-    await dispatchWebhooks(db, { now: new Date(), fetch: stub });
+    await dispatchWebhooks(db, { now: new Date(Date.now() + 1000), fetch: stub });
     expect(got).toHaveLength(0); // backing off
     await dispatchWebhooks(db, { now: new Date(Date.now() + 60_000), fetch: stub });
     expect(got).toHaveLength(failed);

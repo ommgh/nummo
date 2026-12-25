@@ -636,7 +636,8 @@ describe("13. many customers and merchants", () => {
       return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(new Error("timed out"))));
     }) as unknown as typeof fetch;
     const started = Date.now();
-    await dispatchWebhooks(db, { fetch: stub, timeoutMs: 200 });
+    // Postgres queues to the microsecond and Date cuts to the millisecond, so "now" can come just before the event is due.
+    await dispatchWebhooks(db, { now: new Date(Date.now() + 1000), fetch: stub, timeoutMs: 200 });
     expect(hits).toEqual({ bad: 1, good: 1 }); // one timeout, not three hundred
     expect(Date.now() - started).toBeLessThan(5_000);
   });
@@ -737,10 +738,10 @@ describe("webhook deliveries", () => {
     await db.insert(outbox).values({ ...w.scope, eventType: "before", payload: {} });
     await setWebhookEndpoint(db, w.scope, w.url);
     await db.insert(outbox).values({ ...w.scope, eventType: "after", payload: {} });
-    await dispatchWebhooks(db, { fetch: status(500) });
+    await dispatchWebhooks(db, { now: new Date(Date.now() + 1000), fetch: status(500) });
     await setWebhookEndpoint(db, w.scope, `${w.url}/new`);
     const seen: string[] = [];
-    await dispatchWebhooks(db, { fetch: status(200, seen) });
+    await dispatchWebhooks(db, { now: new Date(Date.now() + 1000), fetch: status(200, seen) });
     expect(seen).toEqual([`${w.url}/new`]);
     expect((await listWebhookDeliveries(db, w.scope)).events.map((e) => [e.type, e.state])).toEqual([["after", "delivered"], ["before", "pending"]]);
   });
@@ -797,7 +798,7 @@ describe("webhook deliveries", () => {
     await new Promise((r) => server.once("listening", r));
     await setWebhookEndpoint(db, w.scope, `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`);
     await db.insert(outbox).values({ ...w.scope, eventType: "x", payload: {} });
-    expect(await dispatchWebhooks(db, { policy: strict })).toMatchObject({ failed: 1, delivered: 0 });
+    expect(await dispatchWebhooks(db, { now: new Date(Date.now() + 1000), policy: strict })).toMatchObject({ failed: 1, delivered: 0 });
     expect(hits).toBe(0);
     expect((await listWebhookDeliveries(db, w.scope)).events[0]!.lastError).toContain("not a public address");
     // The same endpoint works where private addresses are allowed.
