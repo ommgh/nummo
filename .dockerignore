@@ -1,10 +1,28 @@
 **/node_modules
 .git
+.github
+.claude
+.firecrawl
 .env
+.env.*
+!.env.example
 *.log
 coverage
 dist
+apps/web/dist
+packages/*/dist
+
+# keys, and the state devnet scripts leave behind
 keys
 **/.keys
 **/*.state.json
-apps/web/dist
+
+# core dumps (root only: the billing rules live in packages/core)
+core.*
+
+# notes and local databases
+docs/research
+pgdata
+**/*.db
+**/*.sqlite*
+**/*.dump*

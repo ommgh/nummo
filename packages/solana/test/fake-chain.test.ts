@@ -66,3 +66,39 @@ describe("classify", () => {
     expect(classify(new Error("something else")).kind).toBe("unknown");
   });
 });
+
+/** Rules read in the program's source (see the comment in fake-chain.ts), which the real chain enforces. */
+describe("FakeChain: subscribing again with the same wallet", () => {
+  async function setup() {
+    const chain = new FakeChain();
+    const plan = chain.createPlan({ owner: "m", amount: 10n * U, periodHours: 1 });
+    const wallet = chain.wallet(50n * U);
+    const activate = async (closeExisting?: { reason: "expired" | "abandoned"; payer: string }) => {
+      const b = await chain.buildActivation({ plan, subscriber: wallet, firstPull: 2n * U, closeExisting });
+      const r = await chain.send(await chain.cosign(chain.walletSign(b.transaction, wallet), b.message, wallet, b.lastValidBlockHeight));
+      return r.ok ? "ok" : r.error.code;
+    };
+    expect(await activate()).toBe("ok");
+    return { chain, wallet, activate, payer: chain.pullerAddress, record: await chain.findSubscriptionAddress(plan.address, wallet) };
+  }
+
+  test("a record in place blocks it (517), and one still running cannot be closed (510)", async () => {
+    const { chain, activate, payer, record } = await setup();
+    expect(await activate()).toBe(517);
+    expect(await activate({ reason: "expired", payer })).toBe(510);
+    chain.cancel(record);
+    expect(await activate({ reason: "expired", payer })).toBe(510); // until its period ends
+    chain.advance(3_600_000);
+    expect(await activate()).toBe(517);
+    expect(await activate({ reason: "expired", payer })).toBe("ok");
+    expect(await chain.getSubscription(record)).toMatchObject({ expiresAt: null, amountPulledInPeriod: 2n * U });
+  });
+
+  test("an abandoned record can be closed by the wallet that paid for it, a live one cannot (130)", async () => {
+    const { chain, wallet, activate, payer, record } = await setup();
+    expect(await activate({ reason: "abandoned", payer })).toBe(130);
+    chain.closeAuthority(wallet);
+    expect(await activate({ reason: "abandoned", payer })).toBe("ok");
+    expect((await chain.getSubscription(record))!.initId).toBe((await chain.getAuthority(wallet))!.initId);
+  });
+});

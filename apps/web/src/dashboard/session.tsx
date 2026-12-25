@@ -13,6 +13,12 @@ export function useSession() {
   return c;
 }
 
+/** Whether the signed-in person may create and revoke keys and change webhooks. The API checks it again. */
+export function useCanManage() {
+  const role = useSession().session.org?.role;
+  return role === "owner" || role === "admin";
+}
+
 /** Loads who is signed in; sends visitors to sign in and new users to create their organization. */
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [env, setEnvState] = useState<Env>(getEnv());

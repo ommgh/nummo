@@ -99,7 +99,7 @@ afterEach(() => {
 afterAll(closeTestDb);
 
 const chains = () => ({ test: chain });
-const tick = () => settleAll(db, chains(), settings, chain.now());
+const tick = () => settleAll(db, chains(), settings);
 const idOf = (url: string) => url.split("/").pop()!;
 
 async function pay(checkoutUrl: string, wallet: string) {

@@ -57,6 +57,7 @@ export type ChainErrorKind =
   | "not_found"
   /** Our side, not the customer's: fee payer out of SOL, blockhash not found, RPC trouble. Retry. */
   | "transient"
+  /** Not recognised. Nothing says it is the customer's fault, so it must never count against them. */
   | "unknown";
 
 export type ChainError = { kind: ChainErrorKind; code: number | null; message: string };
@@ -90,6 +91,18 @@ export type ActivationInput = {
    * of its current period; ending it at once would need the merchant's key.
    */
   cancel?: { plan: string };
+  /**
+   * The wallet's old record for this same plan, closed first in the same
+   * transaction so the plan can be subscribed to again. The program allows one
+   * record per plan and wallet, and an ended one keeps its address until closed.
+   *
+   *   expired    cancelled and past its end: the subscriber's signature closes it
+   *   abandoned  its Subscription Authority was closed or re-created: only the
+   *              wallet that paid its rent can close it, so `payer` must be the puller
+   *
+   * Either way the rent goes back to `payer`.
+   */
+  closeExisting?: { reason: "expired" | "abandoned"; payer: string };
 };
 
 /** A transaction for a customer's wallet to sign. The puller pays the fee and co-signs after. */
@@ -134,6 +147,9 @@ export interface Chain {
   getSubscription(address: string): Promise<OnchainSubscription | null>;
   /** The subscriber's Subscription Authority for `mint`, if any. */
   getAuthority(owner: string): Promise<OnchainAuthority | null>;
+  /** The same reads for many accounts at once, in the order asked (the reconciler). */
+  getSubscriptions(addresses: string[]): Promise<(OnchainSubscription | null)[]>;
+  getAuthorities(owners: string[]): Promise<(OnchainAuthority | null)[]>;
   /** Balance of `owner`'s associated token account for `mint`, or null if it does not exist. */
   getTokenBalance(owner: string): Promise<bigint | null>;
   /** SOL balance of `owner` in lamports (the puller's, for low-balance alerts). */
@@ -142,6 +158,12 @@ export interface Chain {
   findSubscriptionAddress(planAddress: string, subscriber: string): Promise<string>;
 
   getBlockHeight(): Promise<bigint>;
+  /**
+   * Block height at `finalized`. It trails `getBlockHeight` by about 32 blocks
+   * and cannot come from a dropped fork, so it is the one that may declare a
+   * transaction expired.
+   */
+  getFinalizedBlockHeight(): Promise<bigint>;
   getStatuses(signatures: string[]): Promise<TxStatus[]>;
 
   /** Build the one-signature activation: [init authority] + subscribe + first pull [+ cancel the old plan], puller as fee payer. */

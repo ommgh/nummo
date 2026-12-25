@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 const SWATCH = ["bg-plum dark:bg-volt", "bg-lavender", "bg-mist", "bg-berry dark:bg-plum-300"];
 
 export function DashboardStats({ o }: { o: Overview }) {
-  const stats = [
+  const stats: Stat[] = [
     { label: "Customers", value: o.customers.toLocaleString(), foot: `${o.paidSubscribers} on a paid plan` },
     { label: "Paid subscribers", value: o.paidSubscribers.toLocaleString(), foot: o.pastDue ? `${o.pastDue} past due` : o.canceling ? `${o.canceling} canceling` : "none past due", bad: o.pastDue > 0 },
     { label: "Run rate, 30 days", value: usdc(o.runRate30d, { compact: true }), unit: "USDC", foot: "base fees of live plans" },
@@ -20,6 +20,13 @@ export function DashboardStats({ o }: { o: Overview }) {
         : `${o.payments30d} payment${o.payments30d === 1 ? "" : "s"} on-chain`,
     },
   ];
+  return <StatCards stats={stats} />;
+}
+
+export type Stat = { label: string; value: string; unit?: string; foot: string; bad?: boolean };
+
+/** One card per figure, for a grid of hairlines. */
+export function StatCards({ stats }: { stats: Stat[] }) {
   return (
     <>
       {stats.map((s, i) => (

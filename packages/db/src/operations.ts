@@ -24,15 +24,18 @@ import {
   sumQty,
 } from "@usenummo/core";
 import type { Db, Scope } from "./client.ts";
+import { loadCatalog } from "./catalog.ts";
 import { NummoError } from "./errors.ts";
 import { newId } from "./ids.ts";
 import { accruals, grants, ledgerEntries, locks, outbox, usageEvents } from "./schema.ts";
 import { type CustomerCtx, inCustomerTx, refresh, releaseLock } from "./snapshot.ts";
 import { maybeAutoTopUp } from "./billing.ts";
+import { authorizeKey, countKeyUsage, holdKeyBudget, keyInCtx, keyOfLock, type KeyRef, requireKey, type SpendKeyRow } from "./spend-keys.ts";
 
 // ------------------------------------------------------------------ types
 
-export type CheckInput = {
+/** `keyId` or `key` attributes the usage to a spend key and applies its limits (./spend-keys.ts). */
+export type CheckInput = KeyRef & {
   customerId: string;
   featureId: string;
   /** Defaults to 1 for metered features. Ignored for boolean features. */
@@ -63,7 +66,7 @@ export type CheckResult = {
   event?: TrackResult;
 };
 
-export type TrackInput = {
+export type TrackInput = KeyRef & {
   customerId: string;
   featureId: string;
   value: string;
@@ -106,9 +109,19 @@ function parsePositive(value: string | undefined, field: string, fallback: Qty):
   return q;
 }
 
-function featureOf(ctx: CustomerCtx, featureId: string) {
+function featureOf(ctx: Pick<CustomerCtx, "catalog">, featureId: string) {
   const f = ctx.catalog.features.get(featureId);
   if (!f) throw new NummoError("feature_not_found", `feature ${featureId} not found`);
+  return f;
+}
+
+/** The feature, if usage of it can be tracked. */
+function trackable(catalog: CustomerCtx["catalog"], featureId: string) {
+  const f = featureOf({ catalog }, featureId);
+  if (f.type === "boolean") throw new NummoError("invalid_request", `feature ${f.id} is boolean; there is nothing to track`);
+  if (f.type === "credit_system") {
+    throw new NummoError("invalid_request", `track the underlying feature, not the credit system ${f.id} (rule 4)`);
+  }
   return f;
 }
 
@@ -213,38 +226,45 @@ async function emitThresholds(ctx: CustomerCtx, before: Pool[], after: Pool[]) {
   }
 }
 
-function view(ctx: CustomerCtx, featureId: string) {
-  return poolsFor(ctx.catalog, ctx.snapshot, featureId, ctx.now);
+/** What a feature draws on. A spend key gets no overage unless it was made with it: it spends what is there. */
+function view(ctx: CustomerCtx, featureId: string, key: SpendKeyRow | null = null) {
+  const pools = poolsFor(ctx.catalog, ctx.snapshot, featureId, ctx.now);
+  return key && !key.allowOverage ? pools.map((p) => ({ ...p, overage: null })) : pools;
+}
+
+/** Rule 7: the first result recorded under an idempotency key. */
+async function replayOf(ctx: CustomerCtx, idempotencyKey: string | undefined): Promise<TrackResult | null> {
+  if (!idempotencyKey) return null;
+  const [prev] = await ctx.tx
+    .select({ result: usageEvents.result })
+    .from(usageEvents)
+    .where(
+      and(
+        eq(usageEvents.orgId, ctx.scope.orgId),
+        eq(usageEvents.env, ctx.scope.env),
+        eq(usageEvents.customerId, ctx.customerId),
+        eq(usageEvents.idempotencyKey, idempotencyKey),
+      ),
+    );
+  return prev ? { ...(prev.result as TrackResult), replayed: true } : null;
 }
 
 // ------------------------------------------------------------------ track
 
+/**
+ * Record usage. A spend key is counted here but never refused: what was used was
+ * used. `check` and `track` ask the key first.
+ */
 export async function trackInCtx(ctx: CustomerCtx, input: Omit<TrackInput, "customerId">): Promise<TrackResult> {
   const value = parsePositive(input.value, "value", 0n);
 
-  // Rule 7: a repeated idempotency key returns the first result and changes nothing.
-  if (input.idempotencyKey) {
-    const [prev] = await ctx.tx
-      .select({ result: usageEvents.result })
-      .from(usageEvents)
-      .where(
-        and(
-          eq(usageEvents.orgId, ctx.scope.orgId),
-          eq(usageEvents.env, ctx.scope.env),
-          eq(usageEvents.customerId, ctx.customerId),
-          eq(usageEvents.idempotencyKey, input.idempotencyKey),
-        ),
-      );
-    if (prev) return { ...(prev.result as TrackResult), replayed: true };
-  }
+  const prev = await replayOf(ctx, input.idempotencyKey);
+  if (prev) return prev;
 
-  const f = featureOf(ctx, input.featureId);
-  if (f.type === "boolean") throw new NummoError("invalid_request", `feature ${f.id} is boolean; there is nothing to track`);
-  if (f.type === "credit_system") {
-    throw new NummoError("invalid_request", `track the underlying feature, not the credit system ${f.id} (rule 4)`);
-  }
+  const f = trackable(ctx.catalog, input.featureId);
 
-  const before = view(ctx, f.id);
+  const key = await keyInCtx(ctx, input);
+  const before = view(ctx, f.id, key);
   const r = planDeduction(before, value, ctx.now);
   const id = newId("evt");
   await applyDeduction(ctx, r, "usage", { usageEventId: id });
@@ -272,12 +292,13 @@ export async function trackInCtx(ctx: CustomerCtx, input: Omit<TrackInput, "cust
     customerId: ctx.customerId,
     featureId: f.id,
     value: formatQty(value),
-    properties: input.properties ?? null,
+    properties: key ? { ...(input.properties ?? {}), keyId: key.id } : (input.properties ?? null),
     idempotencyKey: input.idempotencyKey ?? null,
     occurredAt: input.occurredAt ?? ctx.now,
     result,
   });
 
+  if (key) await countKeyUsage(ctx, key, f.id, value);
   await refresh(ctx);
   await emitThresholds(ctx, before, view(ctx, f.id));
   if (ctx.autoTopUps.length) await maybeAutoTopUp(ctx);
@@ -285,12 +306,25 @@ export async function trackInCtx(ctx: CustomerCtx, input: Omit<TrackInput, "cust
 }
 
 export function track(db: Db, scope: Scope, input: TrackInput): Promise<TrackResult> {
-  return inCustomerTx(db, scope, input.customerId, (ctx) => trackInCtx(ctx, input));
+  return inCustomerTx(db, scope, input.customerId, async (ctx) => {
+    const key = await keyInCtx(ctx, input);
+    if (key && !(await replayOf(ctx, input.idempotencyKey))) await authorizeKey(ctx, key, input.featureId, parsePositive(input.value, "value", 0n));
+    return trackInCtx(ctx, input);
+  });
 }
 
-/** Up to 1,000 events. Each customer's events run in one transaction, in order. */
+/**
+ * Up to 1,000 events. Each customer's events run in one transaction, in order,
+ * and different customers' transactions commit separately: one transaction for
+ * all of them would hold every customer's lock until the last event.
+ *
+ * Bad input is therefore refused before anything is written. What is left that
+ * can stop a batch half way is the database itself failing; events that carry an
+ * idempotency key are safe to send again after that (rule 7).
+ */
 export async function trackBatch(db: Db, scope: Scope, events: TrackInput[]): Promise<TrackResult[]> {
   if (events.length > 1000) throw new NummoError("invalid_request", "a batch holds at most 1,000 events");
+  await refuseBadEvents(db, scope, events);
   const results: TrackResult[] = new Array(events.length);
   const byCustomer = new Map<string, number[]>();
   events.forEach((e, i) => byCustomer.set(e.customerId, [...(byCustomer.get(e.customerId) ?? []), i]));
@@ -302,14 +336,45 @@ export async function trackBatch(db: Db, scope: Scope, events: TrackInput[]): Pr
   return results;
 }
 
+/** Apply the checks `trackInCtx` makes to every event up front, so none commits if one is wrong. */
+async function refuseBadEvents(db: Db, scope: Scope, events: TrackInput[]) {
+  const catalog = await loadCatalog(db, scope);
+  for (const e of events) {
+    try {
+      parsePositive(e.value, "value", 0n);
+      trackable(catalog, e.featureId);
+      if (e.keyId || e.key) await requireKey(db, scope, e.customerId, e);
+    } catch (err) {
+      // A repeat of an event already recorded returns its first result, even if the config changed since.
+      if (e.idempotencyKey) {
+        const [prev] = await db
+          .select({ id: usageEvents.id })
+          .from(usageEvents)
+          .where(
+            and(
+              eq(usageEvents.orgId, scope.orgId),
+              eq(usageEvents.env, scope.env),
+              eq(usageEvents.customerId, e.customerId),
+              eq(usageEvents.idempotencyKey, e.idempotencyKey),
+            ),
+          );
+        if (prev) continue;
+      }
+      throw err;
+    }
+  }
+}
+
 // ------------------------------------------------------------------ check
 
 export function check(db: Db, scope: Scope, input: CheckInput): Promise<CheckResult> {
   if (input.lock && input.sendEvent) throw new NummoError("invalid_request", "use either lock or sendEvent, not both");
   return inCustomerTx(db, scope, input.customerId, async (ctx) => {
     const f = featureOf(ctx, input.featureId);
+    const key = await keyInCtx(ctx, input);
 
     if (f.type === "boolean") {
+      if (key) await authorizeKey(ctx, key, f.id, 0n);
       return {
         allowed: hasBooleanFeature(ctx.snapshot, f.id),
         customerId: ctx.customerId,
@@ -324,8 +389,11 @@ export function check(db: Db, scope: Scope, input: CheckInput): Promise<CheckRes
     }
 
     const required = parsePositive(input.requiredBalance, "requiredBalance", qty(1));
-    const pools = view(ctx, f.id);
-    const allowed = canCover(pools, required, ctx.now);
+    const pools = view(ctx, f.id, key);
+    // The repeat of a call that was allowed is allowed, even if that call used the last of the balance.
+    const replay = input.sendEvent ? await replayOf(ctx, input.idempotencyKey) : null;
+    if (key && !replay) await authorizeKey(ctx, key, f.id, required);
+    const allowed = replay !== null || canCover(pools, required, ctx.now);
     const result: CheckResult = {
       allowed,
       customerId: ctx.customerId,
@@ -338,14 +406,24 @@ export function check(db: Db, scope: Scope, input: CheckInput): Promise<CheckRes
       nextResetAt: nextResetAt(pools, ctx.now),
     };
     if (!allowed) return result;
+    const showBalances = () => {
+      const after = view(ctx, f.id, key);
+      result.available = formatQty(available(after, ctx.now));
+      result.balances = balancesOf(after, ctx.now);
+      result.overage = overageView(after);
+    };
 
     if (input.sendEvent) {
-      result.event = await trackInCtx(ctx, {
-        featureId: f.id,
-        value: formatQty(required),
-        idempotencyKey: input.idempotencyKey,
-        properties: input.properties,
-      });
+      result.event =
+        replay ??
+        (await trackInCtx(ctx, {
+          featureId: f.id,
+          value: formatQty(required),
+          idempotencyKey: input.idempotencyKey,
+          properties: input.properties,
+          keyId: key?.id,
+        }));
+      showBalances();
     } else if (input.lock) {
       if (f.type === "credit_system") throw new NummoError("invalid_request", "lock the underlying feature, not the credit system");
       if (input.lock.expiresAt.getTime() <= ctx.now.getTime()) throw new NummoError("invalid_request", "lock.expiresAt is in the past");
@@ -370,11 +448,9 @@ export function check(db: Db, scope: Scope, input: CheckInput): Promise<CheckRes
           : null,
         expiresAt: input.lock.expiresAt,
       });
+      if (key) await holdKeyBudget(ctx, key, input.lock.lockId, f.id, required);
       await refresh(ctx);
-      const after = view(ctx, f.id);
-      result.available = formatQty(available(after, ctx.now));
-      result.balances = balancesOf(after, ctx.now);
-      result.overage = overageView(after);
+      showBalances();
       result.lock = { lockId: input.lock.lockId, expiresAt: input.lock.expiresAt.toISOString() };
       if (ctx.autoTopUps.length) await maybeAutoTopUp(ctx);
     }
@@ -423,6 +499,7 @@ export async function finalize(db: Db, scope: Scope, input: FinalizeInput) {
         value: input.overrideValue ?? lock.held,
         idempotencyKey: `lock:${lock.lockId}`,
         properties: input.properties,
+        keyId: await keyOfLock(ctx.tx, scope, lock.lockId),
       });
       await ctx.tx
         .update(locks)

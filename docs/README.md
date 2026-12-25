@@ -1,6 +1,6 @@
 # nummo: usage-based billing on Solana stablecoin rails
 
-Name: `nummo` (decided 2026-11-17; the working name was `bill`). Last updated: 2026-11-18. Status: milestones M1 (ledger core) and M2 (settlement on devnet) built; M3 (product surface) built and passed on devnet, with its mainnet run and recorded walkthrough still to do (the repository is public since 2026-11-17); M4 (agent payments over x402 and MPP, per-model token pricing) built and passed on devnet, with design-partner integrations still to do. See the repository [README](../README.md). Spikes S1 and S2 passed on devnet. To use nummo, start with the [guide](guide/README.md).
+Name: `nummo` (decided 2026-11-17; the working name was `bill`). Last updated: 2026-12-25. Status: milestones M1 (ledger core) and M2 (settlement on devnet) built; M3 (product surface) built and passed on devnet, with its mainnet run and recorded walkthrough still to do (the repository is public since 2026-11-17); M4 (agent payments over x402 and MPP, per-model token pricing) built and passed on devnet, with design-partner integrations still to do. See the repository [README](../README.md). Spikes S1 and S2 passed on devnet. Whether it is ready for production is in [06-readiness.md](06-readiness.md). To use nummo, start with the [guide](guide/README.md).
 
 ## Summary
 
@@ -30,18 +30,25 @@ Licence: Apache-2.0 (decided 2026-11-17). Still open: who holds the key that sig
 3. [03-solana-settlement.md](03-solana-settlement.md): how money moves on-chain, the settlement worker, failure handling, and key custody.
 4. [04-api-and-config.md](04-api-and-config.md): the pricing config file, the SDK, REST endpoints, and webhooks.
 5. [05-roadmap-and-grant.md](05-roadmap-and-grant.md): spikes, milestones, testing, grant strategy, risks, and open questions.
-6. [sources.md](sources.md): every source the plan relies on, with what each one supports.
+6. [06-readiness.md](06-readiness.md): what was checked, what blocks mainnet, and known limits.
+7. [sources.md](sources.md): every source the plan relies on, with what each one supports.
+
+[research/](research/) compares nummo with [Autumn](research/autumn.md) and [Creem](research/creem.md), and covers [agent payments](research/agent-payments.md).
 
 The [guide](guide/README.md) is for people using nummo: quickstart, pricing config, billing flows, self-hosting and mainnet.
 
 ## Start here next session
 
-1. Finish M3's done-when items, each of which needs the owner's hands: publish the npm packages (`pnpm build:packages`, then `pnpm -r publish`; see the root README); run the demo on mainnet with real USDC at small amounts (a funded mainnet puller, a merchant wallet, and where to host it, following [guide/deploy.md](guide/deploy.md)); record the walkthrough with a real wallet extension (Phantom, Solflare or Backpack on devnet).
+1. Finish M3's done-when items, both of which need the owner's hands: run the demo on mainnet with real USDC at small amounts (a funded mainnet puller, a merchant wallet, and where to host it, following [guide/deploy.md](guide/deploy.md)); record the walkthrough with a real wallet extension (Phantom, Solflare or Backpack on devnet).
 2. Ask someone new to follow the [quickstart](guide/quickstart.md) and time it.
-3. M4 is built (see the [M4 results](05-roadmap-and-grant.md#m4-results-2026-11-18)); what is left is two or three design partners integrating on devnet. Possible follow-ups: MPP `session` / x402 `upto` for metered agent calls, and agents with a prepaid balance.
+3. M4 is built (see the [M4 results](05-roadmap-and-grant.md#m4-results-2026-11-18)); what is left is two or three design partners integrating on devnet. Possible follow-ups: MPP `session` / x402 `upto` for metered agent calls.
 4. Finish spike S3 (decode program events) when moving the reconciler from polling to events.
 
-Done on 2026-11-18, for launch readiness: the published packages (`@usenummo/core`, `config`, `sdk`, `solana`, and the CLI as `nummo`) build to `dist/` and were tested from packed tarballs in a fresh project; password reset by email (Resend or any SMTP server); API rate limits; worker alerts (low puller SOL, failing loops) and a heartbeat; `/health/deep`; Railway volume backups (daily and weekly) plus a nightly off-site dump job in `scripts/backup`; Terms of Service and Privacy Policy pages. See [guide/deploy.md](guide/deploy.md).
+No copy of nummo is hosted at the moment: the devnet deployment on Railway was taken down. [guide/deploy.md](guide/deploy.md) says how to run one.
+
+Done on 2026-12-25, tested against `FakeChain` only: agents buy credits with one x402 or MPP payment and spend them with a budgeted spend key or a wallet signature; an agent sandbox, an MCP server, `/openapi.json` and `/skill.md`; autopay charges, trials and discount codes; an Agents page, spend keys and a webhook log in the dashboard; fixes from an audit of the money paths; CI. See [06-readiness.md](06-readiness.md).
+
+Done on 2026-11-18, for launch readiness: the packages (`@usenummo/core`, `config`, `sdk`, `solana`, and the CLI as `nummo`) are on npm at 0.1.0; password reset by email (Resend or any SMTP server); API rate limits; worker alerts (low puller SOL, failing loops) and a heartbeat; `/health/deep`; a nightly off-site dump job in `scripts/backup`; Terms of Service and Privacy Policy pages. See [guide/deploy.md](guide/deploy.md).
 
 Done on 2026-11-17: S1 answered from the program source and its tests (D3 holds); monorepo scaffolded; M1 built; M2 built and its devnet scenarios passed; M3 built (plan changes with proration, scheduled downgrades, one-off and automatic top-ups, customer portal, merchant dashboard, CLI and SDK additions, Docker, mainnet settings, the guide) and its devnet scenarios passed (see the M3 results in [05-roadmap-and-grant.md](05-roadmap-and-grant.md#m3-results-2026-11-17)).
 

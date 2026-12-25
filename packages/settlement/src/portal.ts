@@ -11,13 +11,20 @@
  */
 
 import { and, asc, eq, inArray } from "drizzle-orm";
-import { describePeriod, formatBaseUnits, formatQty, qty } from "@usenummo/core";
+import { describePeriod, formatBaseUnits, formatQty, HOUR_MS, periodAt, qty } from "@usenummo/core";
 import type { TopUpDoc } from "@usenummo/config";
 import {
   attach,
+  autopayUsage,
+  clock,
   createTopUp,
   type Db,
+  describeDiscount,
+  discountOf,
+  firstCharge,
   getCustomer,
+  inTrial,
+  isAutopay,
   loadEnvSettings,
   newId,
   NummoError,
@@ -32,7 +39,7 @@ import { describeFailure, waitForOutcome } from "./confirm.ts";
 import type { SettlementSettings } from "./settings.ts";
 import { applyOnchainState } from "./settle.ts";
 
-const { customers, orgs, plans, planVersions, portalSessions, subscriptions } = schema;
+const { customers, invoices, orgs, plans, planVersions, portalSessions, subscriptions } = schema;
 
 /** How long a portal link works. The merchant creates a new one each time the customer opens billing. */
 export const PORTAL_TTL_MS = 60 * 60_000;
@@ -62,6 +69,46 @@ async function loadPortal(db: Db, id: string) {
   return { ...row, scope: { orgId: row.p.orgId, env: row.p.env } as Scope };
 }
 
+/**
+ * What the portal adds to a customer's live paid subscriptions, by id: a trial
+ * and its first charge, a discount with when it stops, and an autopay's
+ * allowance this period.
+ */
+async function subscriptionExtras(db: Db, ids: string[]) {
+  if (ids.length === 0) return {};
+  const now = clock.now();
+  const rows = await db
+    .select({ sub: subscriptions, pv: planVersions })
+    .from(subscriptions)
+    .innerJoin(planVersions, eq(planVersions.id, subscriptions.planVersionId))
+    .where(inArray(subscriptions.id, ids));
+  const extras = await Promise.all(
+    rows.map(async ({ sub, pv }) => {
+      const discount = await discountOf(db, sub.id);
+      const until = !discount || discount.periods === "forever" ? null : new Date(sub.periodAnchor.getTime() + discount.periods * pv.periodHours! * HOUR_MS);
+      const usage = isAutopay(pv) && sub.subscriptionPda ? await autopayUsage(db, sub, pv, now) : null;
+      const running = discount && (until === null || until > now);
+      return [
+        sub.id,
+        {
+          trial: inTrial(sub, now) ? { endsAt: sub.trialEndsAt!.toISOString(), firstCharge: sub.cancelAt || sub.scheduledAt ? null : firstCharge(sub, pv, discount) } : null,
+          discount: running ? { code: discount.code, description: describeDiscount(discount), until: until?.toISOString() ?? null } : null,
+          autopay: usage
+            ? {
+                cap: formatBaseUnits(usage.cap),
+                used: formatBaseUnits(usage.used),
+                queued: formatBaseUnits(usage.queued),
+                period: describePeriod(pv.periodHours!),
+                resetsAt: periodAt(sub.periodAnchor, pv.periodHours!, now).end.toISOString(),
+              }
+            : null,
+        },
+      ] as const;
+    }),
+  );
+  return Object.fromEntries(extras);
+}
+
 /** GET /portal/:id/data: everything the portal page shows. */
 export async function getPortal(db: Db, chains: Chains, id: string) {
   const { p, org, scope } = await loadPortal(db, id);
@@ -85,12 +132,21 @@ export async function getPortal(db: Db, chains: Chains, id: string) {
       planId: pv.planId,
       version: pv.version,
       name: pv.name,
-      price: pv.periodHours ? { amount: formatBaseUnits(pv.baseAmount), period: describePeriod(pv.periodHours) } : null,
+      price: pv.periodHours && !isAutopay(pv) ? { amount: formatBaseUnits(pv.baseAmount), period: describePeriod(pv.periodHours) } : null,
+      autopay: isAutopay(pv),
       ceiling: pv.ceilingAmount !== null ? formatBaseUnits(pv.ceilingAmount) : null,
       current: customer.subscriptions.some((s) => s.planId === pv.planId && s.version === pv.version && ["active", "past_due", "canceling"].includes(s.status) && !s.replacedBy),
     }));
 
+  const charges = await db
+    .select({ id: invoices.id, description: invoices.description })
+    .from(invoices)
+    .where(inArray(invoices.id, customer.invoices.filter((i) => i.kind === "charge").map((i) => i.id)));
+
   return {
+    extras: await subscriptionExtras(db, customer.subscriptions.filter((s) => s.wallet && ["active", "past_due", "canceling"].includes(s.status)).map((s) => s.id)),
+    /** What each autopay charge is for, by invoice id. */
+    chargeDescriptions: Object.fromEntries(charges.map((c) => [c.id, c.description])),
     merchant: org.name,
     network: chain?.network ?? null,
     returnUrl: p.returnUrl,

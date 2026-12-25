@@ -19,6 +19,7 @@ ${BASE_CSS}
   header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   header h1 { font-size: 32px; margin: 2px 0 0; }
   h2 { font-size: 16px; margin: 0 0 12px; }
+  [hidden] { display: none !important; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .plans { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
   .plan { border: 1px solid var(--line); border-radius: 0; background: var(--bg); padding: 14px; display: grid; gap: 6px; align-content: start; }
@@ -46,6 +47,7 @@ ${BASE_CSS}
     <div class="row"><span class="chip" id="network" hidden></span><a id="back" class="button secondary" hidden>Back</a></div>
   </header>
   <section class="card" id="plan-card"><p class="muted">Loading…</p></section>
+  <div id="autopay-cards"></div>
   <section class="card" id="plans-card" hidden><h2>Change plan</h2><div class="plans" id="plans"></div><div id="change-box"></div></section>
   <section class="card" id="usage-card" hidden><h2>Usage</h2><div class="usage" id="usage"></div></section>
   <section class="card" id="topup-card" hidden><h2>Top up</h2><div id="topup"></div></section>
@@ -73,43 +75,69 @@ ${WALLET_JS}
 
   function mainSub() {
     const live = data.customer.subscriptions.filter((s) => ["active", "past_due", "canceling"].includes(s.status) && !s.replacedBy);
-    return live.find((s) => s.price) || live[0] || null;
+    // An autopay beside a plan gets a card of its own.
+    return live.find((s) => s.price && !extrasOf(s).autopay) || live.find((s) => !s.price) || live[0] || null;
   }
+  const extrasOf = (s) => data.extras[s.id] || {};
+  const LIVE = ["active", "past_due", "canceling"];
 
   function renderPlan() {
-    const s = mainSub();
-    const box = $("plan-card");
+    const main = mainSub();
+    renderSub($("plan-card"), main);
+    const wrap = $("autopay-cards");
+    wrap.innerHTML = "";
+    for (const s of data.customer.subscriptions.filter((s) => LIVE.includes(s.status) && !s.replacedBy && extrasOf(s).autopay && s !== main)) {
+      const card = document.createElement("section");
+      card.className = "card";
+      wrap.append(card);
+      renderSub(card, s, true);
+    }
+  }
+
+  function renderSub(box, s, extra) {
+    const find = (name) => box.querySelector("[data-act=" + name + "]");
     if (!s) { box.innerHTML = "<h2>No plan</h2><p class=muted>You are not on a plan.</p>"; return; }
     const [label, cls] = STATUS[s.status] || [s.status, ""];
+    const { trial, discount, autopay } = extrasOf(s);
     let rows = "";
-    if (s.price) {
+    if (autopay) {
+      rows += "<dt>You allowed</dt><dd>up to " + esc(autopay.cap) + " USDC " + esc(autopay.period) + "</dd>";
+      rows += "<dt>Charged this period</dt><dd>" + esc(autopay.used) + " USDC" + (Number(autopay.queued) > 0 ? ", " + esc(autopay.queued) + " USDC waiting" : "") + "</dd>";
+      rows += "<dt>" + (s.cancelAt ? "Ends" : "Limit starts again") + "</dt><dd>" + esc(fmtDate(s.cancelAt || autopay.resetsAt)) + "</dd>";
+      rows += "<dt>Wallet</dt><dd class=mono>" + esc(short(s.wallet)) + "</dd>";
+    } else if (s.price) {
       rows += "<dt>Price</dt><dd>" + esc(s.price.amount) + " USDC " + esc(s.price.period) + "</dd>";
       rows += "<dt>Most you can be charged</dt><dd>" + esc(s.ceiling) + " USDC per period</dd>";
-      if (s.currentPeriodEnd) rows += "<dt>" + (s.cancelAt ? "Ends" : "Renews") + "</dt><dd>" + esc(fmtDate(s.cancelAt || s.currentPeriodEnd)) + "</dd>";
+      if (discount) rows += "<dt>Discount</dt><dd>" + esc(discount.description) + (discount.until ? " until " + esc(fmtDate(discount.until)) : "") + "</dd>";
+      if (trial) rows += "<dt>Trial ends</dt><dd>" + esc(fmtDate(trial.endsAt)) + "</dd>" + (trial.firstCharge ? "<dt>First charge</dt><dd>" + esc(trial.firstCharge.amount) + " USDC on " + esc(fmtDate(trial.firstCharge.at)) + "</dd>" : "");
+      else if (s.currentPeriodEnd) rows += "<dt>" + (s.cancelAt ? "Ends" : "Renews") + "</dt><dd>" + esc(fmtDate(s.cancelAt || s.currentPeriodEnd)) + "</dd>";
       rows += "<dt>Wallet</dt><dd class=mono>" + esc(short(s.wallet)) + "</dd>";
     } else {
       rows += "<dt>Price</dt><dd>Free</dd>";
     }
     let notes = "";
+    if (trial && s.cancelAt) notes += "<p class=notice>Your trial is cancelled. It ends on " + esc(fmtDate(s.cancelAt)) + " and nothing will be charged.</p>";
     if (s.status === "past_due") notes += "<p class=notice>The last payment failed" + (s.nextRetryAt ? "; it is retried on " + esc(fmtDate(s.nextRetryAt)) : "") + ". Add USDC to your wallet to keep the plan.</p>";
-    if (s.scheduledChange) notes += "<p class=notice>Moves to " + esc(s.scheduledChange.name) + " on " + esc(fmtDate(s.scheduledChange.effectiveAt)) + ". <button class=secondary id=keep>Keep " + esc(s.planName) + "</button></p>";
-    for (const c of data.customer.pendingCheckouts.filter((c) => c.kind !== "topup")) {
+    if (s.scheduledChange) notes += "<p class=notice>Moves to " + esc(s.scheduledChange.name) + " on " + esc(fmtDate(s.scheduledChange.effectiveAt)) + ". <button class=secondary data-act=keep>Keep " + esc(s.planName) + "</button></p>";
+    for (const c of extra ? [] : data.customer.pendingCheckouts.filter((c) => c.kind !== "topup")) {
       const p = data.plans.find((x) => x.planId === c.planId);
       notes += "<p class=notice>" + esc(p ? p.name : c.planId) + " is waiting for your signature. <a class='button' href='/checkout/" + esc(c.id) + "'>Finish</a></p>";
     }
+    const what = autopay ? "autopay" : trial ? "trial" : "plan";
     const actions = s.price && s.subscriptionAddress
-      ? (s.cancelAt ? "<button id=resume>Resume plan</button>" : "<button class=danger id=cancel>Cancel plan</button>")
+      ? (s.cancelAt ? "<button data-act=resume>Resume " + what + "</button>" : "<button class=danger data-act=cancel>Cancel " + what + "</button>")
       : "";
     box.innerHTML = "<div class=row style='justify-content:space-between'><h2 style=margin:0>" + esc(s.planName) + "</h2><span class='chip " + cls + "'>" + esc(label) + "</span></div>" +
-      "<dl>" + rows + "</dl>" + notes + "<div class=row>" + actions + "</div><div class=wallets id=plan-wallets></div>" +
-      (s.price ? "<p class=note style='margin:12px 0 0'>Cancelling is signed by your wallet with the Solana Subscriptions program. The plan stays on until the end of the period, and nothing more can be collected after that.</p>" : "");
-    if ($("cancel")) $("cancel").onclick = () => pickWallet("cancel", s);
-    if ($("resume")) $("resume").onclick = () => pickWallet("resume", s);
-    if ($("keep")) $("keep").onclick = () => change(s.planId, true);
+      "<dl>" + rows + "</dl>" + notes + "<div class=row>" + actions + "</div><div class=wallets data-act=wallets></div>" +
+      (s.price ? "<p class=note style='margin:12px 0 0'>Cancelling is signed by your wallet with the Solana Subscriptions program. " +
+        (trial ? "Cancel before the trial ends and you pay nothing; the plan stays on until then." : (autopay ? "The merchant" : "The plan") + (autopay ? " can still collect what you already owe" : " stays on") + " until the end of the period, and nothing more can be collected after that.") + "</p>" : "");
+    if (find("cancel")) find("cancel").onclick = () => pickWallet(find("wallets"), "cancel", s);
+    if (find("resume")) find("resume").onclick = () => pickWallet(find("wallets"), "resume", s);
+    if (find("keep")) find("keep").onclick = () => change(s.planId, true);
   }
 
-  function pickWallet(action, s) {
-    nummoWallets.buttons($("plan-wallets"), action === "cancel" ? "Cancel with" : "Resume with", async (w) => {
+  function pickWallet(where, action, s) {
+    nummoWallets.buttons(where, action === "cancel" ? "Cancel with" : "Resume with", async (w) => {
       if (busy) return;
       lock(true);
       try {
@@ -133,7 +161,7 @@ ${WALLET_JS}
     $("plans-card").hidden = false;
     $("plans").innerHTML = data.plans.map((p) =>
       "<div class='plan" + (p.current ? " current" : "") + "'><strong>" + esc(p.name) + "</strong>" +
-      "<div class=price>" + (p.price ? esc(p.price.amount) + " <span class=muted style='font-size:13px;font-weight:500'>USDC " + esc(p.price.period) + "</span>" : "Free") + "</div>" +
+      "<div class=price>" + (p.price ? esc(p.price.amount) + " <span class=muted style='font-size:13px;font-weight:500'>USDC " + esc(p.price.period) + "</span>" : p.autopay ? "Pay as you go" : "Free") + "</div>" +
       (p.ceiling ? "<div class=note style=margin:0>At most " + esc(p.ceiling) + " USDC a period</div>" : "") +
       (p.current ? "<span class=chip>Current</span>" : "<button class=secondary data-plan='" + esc(p.planId) + "'>Switch</button>") + "</div>").join("");
     for (const b of $("plans").querySelectorAll("button[data-plan]")) b.onclick = () => change(b.dataset.plan, false);
@@ -150,6 +178,8 @@ ${WALLET_JS}
         if (p.change === "blocked") text = p.reason;
         else if (p.change === "upgrade") text = "Switch to " + p.plan.name + " now: pay " + p.dueNow + " USDC" + (Number(p.credit) > 0 ? " (" + p.credit + " USDC credit for unused time)" : "") + ", signed once with your wallet.";
         else if (p.change === "downgrade") text = "Moves to " + p.plan.name + " on " + fmtDate(p.effectiveAt) + ", when the current period ends." + (p.plan.price ? " You will be asked to sign the new plan then." : "");
+        else if ((data.plans.find((x) => x.planId === planId) || {}).autopay) text = "Sign once with your wallet to let " + data.merchant + " charge up to " + p.plan.ceiling + " USDC " + p.plan.price.period + ". Nothing is charged now.";
+        else if (p.trial) text = "Start a free trial of " + p.plan.name + ": sign once with your wallet, pay nothing now, and " + p.trial.firstCharge + " USDC when it ends.";
         else text = (p.plan.price ? "Subscribe to " + p.plan.name + " for " + p.dueNow + " USDC, signed once with your wallet." : "Move to " + p.plan.name + ".");
         box.innerHTML = "<p class=notice>" + esc(text) + "</p>" + (p.change === "blocked" ? "" : "<div class=row style=margin-top:10px><button id=go>Continue</button><button class=secondary id=nevermind>Not now</button></div>");
         if ($("go")) $("go").onclick = () => change(planId, true);
@@ -204,9 +234,11 @@ ${WALLET_JS}
     const inv = data.customer.invoices;
     if (!inv.length) return;
     $("receipts-card").hidden = false;
-    const KIND = { activation: "Subscription", renewal: "Renewal", overage: "Usage", topup: "Top-up" };
+    const KIND = { activation: "Subscription", renewal: "Renewal", overage: "Usage", topup: "Top-up", pay_per_use: "Pay per use", charge: "Charge" };
+    const about = (i) => i.kind === "charge" && data.chargeDescriptions[i.id] ? data.chargeDescriptions[i.id] : i.lines.some((l) => l.kind === "proration") ? "Plan change" : KIND[i.kind] || i.kind;
+    const off = (i) => i.lines.filter((l) => l.kind === "discount").map((l) => "<div class=note style=margin:0>Discount " + esc(l.amount) + " USDC</div>").join("");
     $("receipts").innerHTML = "<table><thead><tr><th>Date</th><th>For</th><th class=num>Amount</th><th>Status</th><th>Transaction</th></tr></thead><tbody>" +
-      inv.map((i) => "<tr><td>" + esc(fmtDate(i.createdAt)) + "</td><td>" + esc(i.lines.some((l) => l.kind === "proration") ? "Plan change" : KIND[i.kind] || i.kind) + "</td><td class=num>" + esc(i.total) + " USDC</td><td>" + esc(i.status) + "</td><td>" +
+      inv.map((i) => "<tr><td>" + esc(fmtDate(i.createdAt)) + "</td><td>" + esc(about(i)) + off(i) + "</td><td class=num>" + esc(i.total) + " USDC</td><td>" + esc(i.status) + "</td><td>" +
         (i.payments.map((p) => "<a class=mono target=_blank rel=noopener href='" + explorerTx(p.signature, data.network) + "'>" + esc(short(p.signature)) + "</a>").join("<br>") || "<span class=muted>none</span>") + "</td></tr>").join("") +
       "</tbody></table>";
   }

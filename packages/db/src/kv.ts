@@ -1,23 +1,32 @@
 /**
  * A small key-value store in Postgres, shared by every API instance. Agent
- * payments keep MPP replay markers here (packages/agents/src/store.ts).
+ * payments keep MPP replay markers here (packages/agents/src/store.ts), and
+ * organizations made by agents keep their claim tokens here (./provision.ts).
  */
 
-import { eq, lt, sql } from "drizzle-orm";
-import type { Db } from "./client.ts";
+import { and, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
+import type { Db, DbOrTx } from "./client.ts";
 import { kvStore } from "./schema.ts";
 
 export type KvChange<R> = { op: "noop" | "set" | "delete"; value?: string; result: R };
 
 export const kv = {
-  async get(db: Db, key: string): Promise<string | null> {
+  async get(db: DbOrTx, key: string): Promise<string | null> {
     const [row] = await db.select({ value: kvStore.value }).from(kvStore).where(eq(kvStore.key, key));
     return row?.value ?? null;
   },
-  async put(db: Db, key: string, value: string, expiresAt: Date | null = null) {
+  /** Like `get`, but a value past its expiry reads as missing even before a sweep removes it. */
+  async getLive(db: DbOrTx, key: string, now = new Date()): Promise<string | null> {
+    const [row] = await db
+      .select({ value: kvStore.value })
+      .from(kvStore)
+      .where(and(eq(kvStore.key, key), or(isNull(kvStore.expiresAt), gt(kvStore.expiresAt, now))));
+    return row?.value ?? null;
+  },
+  async put(db: DbOrTx, key: string, value: string, expiresAt: Date | null = null) {
     await db.insert(kvStore).values({ key, value, expiresAt }).onConflictDoUpdate({ target: kvStore.key, set: { value, expiresAt } });
   },
-  async delete(db: Db, key: string) {
+  async delete(db: DbOrTx, key: string) {
     await db.delete(kvStore).where(eq(kvStore.key, key));
   },
   /** Atomic read-modify-write of one key; `fn` runs under a lock held for the key. */

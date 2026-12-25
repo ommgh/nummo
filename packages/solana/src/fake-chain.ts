@@ -8,7 +8,14 @@
  * - a cancelled subscription can be pulled until the end of the period it was
  *   cancelled in, then fails with 508;
  * - a closed or re-created Subscription Authority makes the record stale (136);
- * - the token transfer fails with SPL Token error 1 when the balance is short.
+ * - the token transfer fails with SPL Token error 1 when the balance is short;
+ * - an ended record stays at its address, and `subscribe` refuses that address
+ *   (517) until the record is closed. The subscriber may close it once it was
+ *   cancelled and its end has passed (510 before that); the wallet that paid its
+ *   rent may close it once its Subscription Authority is gone (130 otherwise).
+ *   The address can be subscribed to again in the same transaction. Read in
+ *   `revoke_delegation.rs`, `revoke_abandoned_subscription.rs`, `subscribe.rs`
+ *   and `helpers/program.rs` at commit 57290f4; not yet repeated on devnet.
  *
  * Time is controlled by the test (`advance`, `setNow`), and sends can be made to
  * drop, time out, or stay pending, to exercise safe resend.
@@ -37,6 +44,8 @@ const HOUR = 3_600_000;
 /** Roughly 400 ms slots; a blockhash stays valid for 150 blocks (about a minute). */
 const SLOT_MS = 400;
 const BLOCKHASH_LIFETIME = 150n;
+/** How far `finalized` trails `confirmed`. */
+const FINALITY_LAG = 32n;
 
 type Op =
   | {
@@ -48,6 +57,8 @@ type Op =
       firstPull: string;
       /** A plan change also cancels the subscriber's subscription to this plan. */
       cancelPlan: string | null;
+      /** Close the wallet's old record for this plan first. */
+      closeExisting: "expired" | "abandoned" | null;
     }
   | { kind: "pull"; plan: string; subscription: string; subscriber: string; amount: string }
   | { kind: "cancel"; plan: string; subscriber: string }
@@ -181,6 +192,12 @@ export class FakeChain implements Chain {
     const a = this.authorities.get(owner);
     return a ? { ...a } : null;
   }
+  async getSubscriptions(addresses: string[]) {
+    return Promise.all(addresses.map((a) => this.getSubscription(a)));
+  }
+  async getAuthorities(owners: string[]) {
+    return Promise.all(owners.map((o) => this.getAuthority(o)));
+  }
   /** SOL balances in lamports by owner; an owner with no entry holds 1 SOL. */
   readonly solBalances = new Map<string, bigint>();
   async getSolBalance(owner: string) {
@@ -197,6 +214,9 @@ export class FakeChain implements Chain {
   }
   async getBlockHeight() {
     return this.blockHeight();
+  }
+  async getFinalizedBlockHeight() {
+    return this.blockHeight() - FINALITY_LAG;
   }
   async getStatuses(signatures: string[]): Promise<TxStatus[]> {
     return signatures.map((sig) => {
@@ -219,6 +239,7 @@ export class FakeChain implements Chain {
       expectedInitId: authority ? authority.initId : null,
       firstPull: input.firstPull.toString(),
       cancelPlan: input.cancel?.plan ?? null,
+      closeExisting: input.closeExisting?.reason ?? null,
     };
     return { ...this.forWallet(op), createsAuthority: !authority };
   }
@@ -410,7 +431,19 @@ export class FakeChain implements Chain {
         return this.err(ERROR_CODES.STALE_SUBSCRIPTION_AUTHORITY, "StaleSubscriptionAuthority");
       }
       const subAddress = `sub_${plan.address}_${op.subscriber}`;
-      if (this.subscriptions.has(subAddress)) return chainError("unknown", "AlreadySubscribed");
+      const existing = this.subscriptions.get(subAddress);
+      if (op.closeExisting) {
+        if (!existing) return chainError("unknown", "InvalidAccountOwner");
+        if (op.closeExisting === "expired") {
+          if (!existing.expiresAt || existing.expiresAt.getTime() > this.clock) return this.err(ERROR_CODES.SUBSCRIPTION_NOT_CANCELLED, "SubscriptionNotCancelled");
+        } else {
+          // Judged before a new authority is created: the close is the transaction's first instruction.
+          const live = this.authorities.get(op.subscriber);
+          if (existing.payer !== this.pullerAddress || live?.initId === existing.initId) return this.err(ERROR_CODES.UNAUTHORIZED, "Unauthorized");
+        }
+      } else if (existing) {
+        return this.err(ERROR_CODES.ALREADY_SUBSCRIBED, "AlreadySubscribed");
+      }
       const sub: OnchainSubscription = {
         address: subAddress,
         subscriber: op.subscriber,
@@ -442,7 +475,8 @@ export class FakeChain implements Chain {
     }
 
     const sub = this.subscriptions.get(op.subscription);
-    if (!sub) return chainError("not_found", `subscription ${op.subscription} not found`);
+    // The program's owner check on the record account; it has no error code of its own for "missing".
+    if (!sub) return chainError("unknown", `InvalidAccountOwner: subscription ${op.subscription}`);
     const amount = BigInt(op.amount);
     const e = this.checkPull(plan, sub, amount);
     if (e) return e;
@@ -455,14 +489,16 @@ export class FakeChain implements Chain {
     const auth = this.authorities.get(sub.subscriber);
     // In an activation the authority may be created in the same transaction.
     if (auth && auth.initId !== sub.initId) return this.err(ERROR_CODES.STALE_SUBSCRIPTION_AUTHORITY, "StaleSubscriptionAuthority");
-    if (!auth && this.subscriptions.has(sub.address)) return this.err(ERROR_CODES.STALE_SUBSCRIPTION_AUTHORITY, "StaleSubscriptionAuthority");
+    if (!auth && this.subscriptions.get(sub.address)?.initId === sub.initId) return this.err(ERROR_CODES.STALE_SUBSCRIPTION_AUTHORITY, "StaleSubscriptionAuthority");
     if (plan.endTs !== 0n && BigInt(Math.floor(this.clock / 1000)) > plan.endTs) return this.err(ERROR_CODES.PLAN_EXPIRED, "PlanExpired");
     if (sub.expiresAt && this.clock >= sub.expiresAt.getTime()) return this.err(ERROR_CODES.SUBSCRIPTION_CANCELLED, "SubscriptionCancelled");
     const probe = structuredClone(sub);
     this.roll(probe);
     if (probe.amountPulledInPeriod + amount > plan.amount) return this.err(ERROR_CODES.AMOUNT_EXCEEDS_PERIOD_LIMIT, "AmountExceedsPeriodLimit");
     if (this.frozen.has(sub.subscriber)) return this.err(ERROR_CODES.TOKEN_ACCOUNT_FROZEN, "AccountFrozen");
-    if ((this.balances.get(sub.subscriber) ?? 0n) < amount) return this.err(ERROR_CODES.TOKEN_INSUFFICIENT_FUNDS, "insufficient funds");
+    // The program checks the token account before the transfer, so a closed one is not "insufficient funds".
+    if (!this.balances.has(sub.subscriber)) return this.err(ERROR_CODES.INVALID_TOKEN_ACCOUNT, "InvalidTokenSplTokenAccountData");
+    if (this.balances.get(sub.subscriber)! < amount) return this.err(ERROR_CODES.TOKEN_INSUFFICIENT_FUNDS, "insufficient funds");
     return null;
   }
 

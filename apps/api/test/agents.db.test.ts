@@ -123,10 +123,13 @@ describe("pay per use (x402 / MPP)", () => {
     expect(inv[0]!.payments[0]).toMatchObject({ signature: SIG_1, amount: "0.01" });
   });
 
-  test("the same payment is recorded once", async () => {
-    const again = await nummo.pay({ request: { method: "POST", url: `${appUrl}/agent/chat`, headers: { "payment-signature": SIG_1 } }, featureId: "premium_message" });
-    expect(again.status).toBe("paid");
-    if (again.status === "paid") expect(again.event?.replayed).toBe(true);
+  test("the same payment is recorded once, and is not served again", async () => {
+    const charged = fake.charged.length;
+    const again = await fetch(`${appUrl}/agent/chat`, { method: "POST", headers: { "payment-signature": SIG_1 } });
+    expect(again.status).toBe(402);
+    expect(again.headers.get("payment-required")).toBe("challenge");
+    expect(await again.json()).toMatchObject({ code: "payment_already_used" });
+    expect(fake.charged).toHaveLength(charged);
     expect((await nummo.customers.invoices(`wallet:${AGENT}`)).invoices).toHaveLength(1);
   });
 
@@ -188,12 +191,12 @@ describe("per-model token pricing", () => {
   test("tokens are charged in credits at the model's rates", async () => {
     // 1,000 input tokens at 0.0006 credits + 200 output at 0.003 = 0.6 + 0.6 = 1.2 credits.
     const r = await nummo.trackTokens({ customerId: "carol", model: "claude-opus-5-5", usage: { input: 1000, output: 200 }, idempotencyKey: "call_1" });
-    expect(r.events.map((e) => [e.kind, e.featureId, e.deducted])).toEqual([
+    expect(r!.events.map((e) => [e.kind, e.featureId, e.deducted])).toEqual([
       ["input", "claude_opus_5_5_input", [{ featureId: "credits", amount: "0.6" }]],
       ["output", "claude_opus_5_5_output", [{ featureId: "credits", amount: "0.6" }]],
     ]);
     const again = await nummo.trackTokens({ customerId: "carol", model: "claude-opus-5-5", usage: { input: 1000, output: 200 }, idempotencyKey: "call_1" });
-    expect(again.events.every((e) => e.replayed)).toBe(true);
+    expect(again!.events.every((e) => e.replayed)).toBe(true);
     const carol = await nummo.customers.get("carol");
     expect(carol.balances.find((b) => b.featureId === "credits")?.balance).toBe("98.8");
   });

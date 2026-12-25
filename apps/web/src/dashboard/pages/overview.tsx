@@ -4,7 +4,7 @@ import { Dashboard } from "@/components/dashboard";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useApi } from "@/hooks/use-api";
-import type { ApiKey, Overview, PlanVersion } from "@/lib/types";
+import type { Overview, Setup } from "@/lib/types";
 import { useSession } from "@/dashboard/session";
 import { ErrorNote, PageHeader } from "@/dashboard/ui";
 import { cn } from "@/lib/utils";
@@ -42,7 +42,7 @@ export function OverviewPage() {
         </div>
       ) : (
         <>
-          {data.customers === 0 && <GettingStarted />}
+          {!Object.values(data.setup).every(Boolean) && <GettingStarted setup={data.setup} />}
           <Dashboard o={data} />
         </>
       )}
@@ -50,20 +50,19 @@ export function OverviewPage() {
   );
 }
 
-/** First-run checklist: a key, a pricing config, a published plan, a first customer. */
-function GettingStarted() {
-  const keys = useApi<{ keys: ApiKey[] }>("/keys");
-  const plans = useApi<{ versions: PlanVersion[] }>("/plans");
-  const { env } = useSession();
-  const hasKey = !!keys.data?.keys.some((k) => k.env === env && !k.revokedAt);
-  const hasPlans = !!plans.data?.versions.length;
-  const published = !!plans.data?.versions.some((v) => v.published);
-  const steps = [
-    { done: hasKey, title: "Create an API key", body: "Your server calls nummo with a secret key.", to: "/dashboard/keys" },
-    { done: hasPlans, title: "Push your pricing", body: "Define features and plans in nummo.config.ts, then run nummo push.", href: "https://github.com/ommgh/nummo/blob/master/docs/guide/pricing-config.md" },
-    { done: published, title: "Publish paid plans on-chain", body: "Sign once with your merchant wallet; payments land in it directly.", to: "/dashboard/plans" },
-    { done: false, title: "Charge your first customer", body: "attach() returns a checkout link; the customer signs with their wallet.", href: "https://github.com/ommgh/nummo/blob/master/docs/guide/quickstart.md" },
+const GUIDE = "https://github.com/ommgh/nummo/blob/master/docs/guide";
+
+/** The first-run checklist, from what the organization has really done. Gone once everything is. */
+function GettingStarted({ setup }: { setup: Setup }) {
+  const steps: { done: boolean; title: string; body: string; to?: string; href?: string }[] = [
+    { done: setup.key, title: "Create an API key", body: "Your server calls nummo with a secret key.", to: "/dashboard/keys" },
+    { done: setup.config, title: "Push your pricing", body: "Define features and plans in nummo.config.ts, then run nummo push.", href: `${GUIDE}/pricing-config.md` },
+    { done: setup.plan, title: "Publish a paid plan", body: "Sign once with your wallet; payments land in it directly. Selling only credits? Set payTo instead.", to: "/dashboard/plans" },
+    { done: setup.customer, title: "Add your first customer", body: "They appear the first time your server calls check, track or attach for them.", href: `${GUIDE}/quickstart.md` },
+    { done: setup.payment, title: "Take your first payment", body: "attach() returns a checkout link; the customer signs with their wallet.", href: `${GUIDE}/billing-flows.md` },
+    { done: setup.webhook, title: "Set a webhook", body: "Hear about renewals, failed payments and empty balances as they happen.", to: "/dashboard/webhooks" },
   ];
+  const done = steps.filter((s) => s.done).length;
   return (
     <section className="dark relative mb-6 overflow-hidden bg-plum p-5 text-foreground md:p-7">
       <div aria-hidden className="blueprint pointer-events-none absolute inset-y-0 right-0 w-1/2 [mask-image:linear-gradient(90deg,transparent,black)]" />
@@ -74,16 +73,18 @@ function GettingStarted() {
             Getting started
           </p>
           <h2 className="mt-3 font-medium text-3xl tracking-[-0.03em]">Get set up</h2>
-          <p className="mt-1 text-muted-foreground text-sm">Four steps from zero to your first on-chain charge. About 30 minutes on devnet.</p>
+          <p className="mt-1 text-muted-foreground text-sm">
+            {done === 0 ? "Six steps from zero to your first on-chain charge. About 30 minutes on devnet." : `${done} of ${steps.length} done.`}
+          </p>
         </div>
         <Mascot body="volt" className="pointer-events-none -my-4 hidden w-32 shrink-0 lg:block" pose="point" />
       </div>
-      <ol className="relative grid gap-px border bg-border sm:grid-cols-2 lg:grid-cols-4">
+      <ol className="relative grid gap-px border bg-border sm:grid-cols-2 lg:grid-cols-3">
         {steps.map((s, i) => {
           const inner = (
             <>
               <div className="flex items-center gap-2 text-xs">
-                {s.done ? <CheckCircleIcon className="size-4 text-volt" weight="fill" /> : <CircleIcon className="size-4 text-muted-foreground" />}
+                {s.done ? <CheckCircleIcon aria-label="Done" className="size-4 text-volt" weight="fill" /> : <CircleIcon aria-label="To do" className="size-4 text-muted-foreground" />}
                 <span className="caption font-medium text-muted-foreground">Step 0{i + 1}</span>
               </div>
               <p className={cn("font-medium text-sm", s.done && "text-muted-foreground line-through")}>{s.title}</p>

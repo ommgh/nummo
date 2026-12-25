@@ -3,14 +3,14 @@
  */
 
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
-import { type ConfigDoc, ConfigError, onchainTerms, type PlanDoc, validateDocument } from "@usenummo/config";
+import { type ConfigDoc, ConfigError, type DiscountDoc, onchainTerms, type PlanDoc, planDocSchema, validateDocument } from "@usenummo/config";
 import { type Catalog, type FeatureDef, qty } from "@usenummo/core";
 import type { Db, DbOrTx, Scope } from "./client.ts";
 import { NummoError } from "./errors.ts";
 import { newId } from "./ids.ts";
 import { creditRates, envSettings, features, planItems, plans, planVersions } from "./schema.ts";
 
-export type ConfigChange = { kind: "feature" | "plan_version" | "settings"; id: string; action: "create" | "update" | "unchanged" | "archive" };
+export type ConfigChange = { kind: "feature" | "plan_version" | "settings" | "discount"; id: string; action: "create" | "update" | "unchanged" | "archive" };
 
 /**
  * The fields an on-chain plan freezes. Changing any of them needs a new version
@@ -19,6 +19,8 @@ export type ConfigChange = { kind: "feature" | "plan_version" | "settings"; id: 
 function frozenTerms(p: PlanDoc) {
   return canonical({
     price: p.price,
+    // Absent from documents written before autopay existed.
+    autopay: p.autopay ?? null,
     ceiling: onchainTerms(p)?.amount.toString() ?? null,
     overage: p.items
       .filter((i) => i.overage)
@@ -138,7 +140,7 @@ export async function applyConfig(db: Db, scope: Scope, raw: unknown, opts: { dr
           name: p.name,
           isDefault: p.default,
           baseAmount: BigInt(p.price?.amount ?? 0),
-          periodHours: p.price?.periodHours ?? null,
+          periodHours: terms?.periodHours ?? null,
           ceilingAmount: terms?.amount ?? null,
           document: p,
         };
@@ -148,12 +150,13 @@ export async function applyConfig(db: Db, scope: Scope, raw: unknown, opts: { dr
           if (frozenTerms(prev.document as PlanDoc) !== frozenTerms(p)) {
             throw new NummoError(
               "version_required",
-              `plan ${p.id} v${p.version}: price, period and overage terms are fixed once a version exists ` +
+              `plan ${p.id} v${p.version}: price, period, autopay cap and overage terms are fixed once a version exists ` +
                 `(they become the on-chain plan the customer signs). Bump the version to change them.`,
             );
           }
           versionId = prev.id;
-          const same = canonical(prev.document) === canonical(p);
+          // Parsed again, so a field added to the schema since does not read as a change.
+          const same = canonical(planDocSchema.parse(prev.document)) === canonical(p);
           await tx.update(planVersions).set(versionRow).where(eq(planVersions.id, versionId));
           await tx.delete(planItems).where(eq(planItems.planVersionId, versionId));
           changes.push({ kind: "plan_version", id: `${p.id}@${p.version}`, action: same ? "unchanged" : "update" });
@@ -198,10 +201,20 @@ export async function applyConfig(db: Db, scope: Scope, raw: unknown, opts: { dr
           action: !prevSettings ? "create" : sameSettings ? "unchanged" : "update",
         });
       }
+      // Discount codes, one change each. Running discounts keep the terms they were given.
+      const before = new Map(((prevSettings?.discounts ?? []) as DiscountDoc[]).map((d) => [d.code, d]));
+      for (const d of doc.discounts) {
+        const prev = before.get(d.code);
+        before.delete(d.code);
+        changes.push({ kind: "discount", id: d.code, action: !prev ? "create" : canonical(prev) === canonical(d) ? "unchanged" : "update" });
+      }
+      for (const code of before.keys()) changes.push({ kind: "discount", id: code, action: "archive" });
+
+      const row = { ...settings, discounts: doc.discounts };
       await tx
         .insert(envSettings)
-        .values({ ...scope, ...settings })
-        .onConflictDoUpdate({ target: [envSettings.orgId, envSettings.env], set: { ...settings, updatedAt: new Date() } });
+        .values({ ...scope, ...row })
+        .onConflictDoUpdate({ target: [envSettings.orgId, envSettings.env], set: { ...row, updatedAt: new Date() } });
 
       if (opts.dryRun) throw DRY;
     });

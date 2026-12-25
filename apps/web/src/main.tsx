@@ -12,6 +12,7 @@ const SignIn = lazy(() => import("@/auth/sign-in").then((m) => ({ default: m.Sig
 const SignUp = lazy(() => import("@/auth/sign-up").then((m) => ({ default: m.SignUpPage })));
 const ForgotPassword = lazy(() => import("@/auth/reset-password").then((m) => ({ default: m.ForgotPasswordPage })));
 const ResetPassword = lazy(() => import("@/auth/reset-password").then((m) => ({ default: m.ResetPasswordPage })));
+const Claim = lazy(() => import("@/auth/claim").then((m) => ({ default: m.ClaimPage })));
 const Terms = lazy(() => import("@/site/legal").then((m) => ({ default: m.TermsPage })));
 const Privacy = lazy(() => import("@/site/legal").then((m) => ({ default: m.PrivacyPage })));
 const Onboarding = lazy(() => import("@/auth/onboarding").then((m) => ({ default: m.OnboardingPage })));
@@ -32,6 +33,7 @@ const router = createBrowserRouter([
       { path: "/forgot-password", element: <ForgotPassword /> },
       { path: "/reset-password", element: <ResetPassword /> },
       { path: "/onboarding", element: <Onboarding /> },
+      { path: "/claim", element: <Claim /> },
       { path: "/terms", element: <Terms /> },
       { path: "/privacy", element: <Privacy /> },
       {
@@ -43,6 +45,7 @@ const router = createBrowserRouter([
           { path: "customers/:id", lazy: page(() => import("@/dashboard/pages/customer"), "CustomerPage") },
           { path: "plans", lazy: page(() => import("@/dashboard/pages/plans"), "PlansPage") },
           { path: "payments", lazy: page(() => import("@/dashboard/pages/payments"), "PaymentsPage") },
+          { path: "agents", lazy: page(() => import("@/dashboard/pages/agents"), "AgentsPage") },
           { path: "usage", lazy: page(() => import("@/dashboard/pages/usage"), "UsagePage") },
           { path: "webhooks", lazy: page(() => import("@/dashboard/pages/webhooks"), "WebhooksPage") },
           { path: "keys", lazy: page(() => import("@/dashboard/pages/keys"), "KeysPage") },

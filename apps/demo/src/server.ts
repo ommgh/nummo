@@ -8,10 +8,12 @@
  * customer portal (plan changes, receipts, cancel). Set DEMO_SKIP_PAYMENT=1 to
  * upgrade without a wallet (test only).
  *
- * Milestone M4 adds two routes:
+ * Milestone M4 and agent credits add three routes:
  *   POST /agent/chat    the same chat for agents: pay 0.01 USDC per premium
  *                       message over x402 or MPP, no account needed
  *                       (src/agent.ts is a script that does this)
+ *   POST /credits       a pack of credits for one such payment, spent on
+ *                       /agent/chat with the key it returns (src/agent-credits.ts)
  *   POST /api/complete  a model call charged per token at the model's price
  */
 
@@ -19,6 +21,9 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { Nummo, NummoApiError, type PaywallGranted } from "@usenummo/sdk";
 
+const port = Number(process.env.DEMO_PORT ?? 3000);
+/** Our own address, never the request's Host: wallets sign in to it by name. */
+const publicUrl = process.env.DEMO_PUBLIC_URL ?? `http://localhost:${port}`;
 const nummo = new Nummo();
 const app = new Hono<{ Variables: { nummo: PaywallGranted } }>();
 
@@ -35,13 +40,16 @@ app.post("/api/chat", async (c) => {
   return c.json({ allowed: true, reply, failedOpen: gate.failedOpen ?? false });
 });
 
-// Agents: a signed-in user (x-user) with credits is served from them; anyone else is
+// Agents: a signed-in user (x-user) or a spend key with credits is served from them; anyone else is
 // answered with a 402 offering x402 and MPP, and served once they pay.
 const agentGate = nummo.paywall({
   featureId: "premium_message",
   identify: (req) => req.headers.get("x-user"),
   description: "One premium chat message",
+  publicUrl,
+  creditsUrl: "/credits",
 });
+app.post("/credits", nummo.creditStore({ featureId: "credits", publicUrl }).hono());
 app.post("/agent/chat", agentGate.hono(), async (c) => {
   const { message = "" } = await c.req.json<{ message?: string }>().catch(() => ({ message: "" }));
   const grant = c.get("nummo");
@@ -62,7 +70,8 @@ app.post("/api/complete", async (c) => {
   const completion = `(${model}) ${prompt.split(" ").reverse().join(" ")}`;
   const output = Math.ceil(completion.length / 4);
   const tracked = await nummo.trackTokens({ customerId: userId, model, usage: { input, output } });
-  const credits = tracked.events.reduce((sum, e) => sum + e.deducted.reduce((s, d) => s + Number(d.amount), 0), 0);
+  // Null while nummo is unreachable: the call is queued, and its price known later.
+  const credits = tracked && tracked.events.reduce((sum, e) => sum + e.deducted.reduce((s, d) => s + Number(d.amount), 0), 0);
   return c.json({ allowed: true, completion, usage: { input, output }, credits });
 });
 
@@ -103,8 +112,14 @@ app.post("/api/billing", async (c) => {
   return c.json(await nummo.portal({ customerId: userId, returnUrl: new URL("/", c.req.url).toString() }));
 });
 
-const port = Number(process.env.DEMO_PORT ?? 3000);
-serve({ fetch: app.fetch, port }, () => console.log(`demo chat on http://localhost:${port}`));
+const server = serve({ fetch: app.fetch, port }, () => console.log(`demo chat on http://localhost:${port}`));
+
+// Usage tracked while nummo was unreachable is queued in memory. Send it before going.
+process.once("SIGTERM", async () => {
+  server.close();
+  await nummo.flush();
+  process.exit(0);
+});
 
 const PAGE = /* html */ `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

@@ -8,7 +8,7 @@
  */
 
 import { existsSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -16,7 +16,9 @@ import { address, createSolanaRpc } from "@solana/kit";
 import { type ConfigInput, toDocument } from "@usenummo/config";
 import { Nummo, NummoApiError } from "@usenummo/sdk";
 import { loadKeypair, publishPlan, withRateLimitRetry } from "@usenummo/solana";
+import { claim, initAgent } from "./agent.ts";
 import { credentialsPath, readCredentials, removeCredentials, resolveAuth, writeCredentials } from "./credentials.ts";
+import { listen } from "./listen.ts";
 import { addressOf, balances, newKeypairFile } from "./wallet.ts";
 import { CONFIG_TEMPLATE } from "./template.ts";
 
@@ -104,6 +106,10 @@ const HELP = `usage: nummo <command>
 
 Getting started
   nummo init [--config nummo.config.ts]       write a starter pricing config
+  nummo init --agent [--api <url>] [--name <app>] [--env <file>]
+                                               for coding agents: an organization and test key with no account,
+                                               plus the starter config; --env adds the key to that file
+  nummo claim                                  a link that makes the person who opens it the owner
   nummo login --key <secret key> [--api <url>] store a key for the other commands
   nummo logout
   nummo whoami                                 which API and environment the key reaches
@@ -124,6 +130,8 @@ Customers
 
 Operations
   nummo verify                                 compare our records with the chain; exits 1 on drift
+  nummo webhooks listen --forward <url> [--secret <whsec_...>]
+                                               send new webhook events to a local server
   nummo dashboard                              the dashboard's address
 
 env: NUMMO_SECRET_KEY and NUMMO_API_URL (default http://localhost:8787) override \`nummo login\`.`;
@@ -138,6 +146,11 @@ async function main() {
       key: { type: "string" },
       api: { type: "string" },
       search: { type: "string" },
+      agent: { type: "boolean", default: false },
+      name: { type: "string" },
+      env: { type: "string" },
+      forward: { type: "string" },
+      secret: { type: "string" },
       network: { type: "string", default: "devnet" },
       force: { type: "boolean", default: false },
       yes: { type: "boolean", short: "y", default: false },
@@ -149,6 +162,10 @@ async function main() {
 
   // Commands that need no API key.
   if (cmd === "init") {
+    if (values.agent) {
+      const apiUrl = (values.api ?? process.env.NUMMO_API_URL ?? "http://localhost:8787").replace(/\/$/, "");
+      return initAgent({ apiUrl, name: values.name ?? (basename(process.cwd()).slice(0, 80) || "My app"), configPath: values.config!, envFile: values.env, force: values.force });
+    }
     const path = resolve(values.config!);
     if (existsSync(path) && !values.force) throw new Error(`${values.config} exists; pass --force to overwrite it`);
     writeFileSync(path, CONFIG_TEMPLATE);
@@ -187,6 +204,11 @@ async function main() {
   if (cmd === "plans" && sub === "publish") {
     if (!values.keypair) throw new Error("pass --keypair <path to the merchant wallet's keypair file>");
     return publish(nummo, values.keypair, values.rpc, values.yes!);
+  }
+  if (cmd === "claim") return claim(apiUrl, auth.secretKey);
+  if (cmd === "webhooks" && sub === "listen") {
+    if (!values.forward) throw new Error("pass --forward <url>, for example http://localhost:3000/hook");
+    return listen(nummo, { apiUrl, key: auth.secretKey, forward: values.forward, secret: values.secret });
   }
   if (cmd === "verify") return verifyCmd(nummo);
   if (cmd === "customers" && sub === "get" && arg) return console.log(JSON.stringify(await nummo.customers.get(arg), null, 2));

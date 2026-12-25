@@ -5,8 +5,8 @@
  */
 
 import { Hono } from "hono";
-import type { Context, MiddlewareHandler } from "hono";
-import { z } from "zod";
+import type { Context, ErrorHandler, MiddlewareHandler } from "hono";
+import type { z } from "zod";
 import { AgentPayments } from "@usenummo/agents";
 import {
   applyConfig,
@@ -16,14 +16,17 @@ import {
   checkTokens,
   trackTokens,
   createTopUp,
+  deleteCustomer,
   finalize,
   getCustomer,
   grantBalance,
   listCustomers,
-  listEvents,
-  listInvoices,
+  listEventsPage,
+  listInvoicesPage,
+  listWebhookEvents,
   preview,
   resolveApiKey,
+  setCheckoutDiscount,
   track,
   trackBatch,
   upsertCustomer,
@@ -54,87 +57,17 @@ import {
 import { CHECKOUT_PAGE } from "./checkout-page.ts";
 import { PORTAL_PAGE } from "./portal-page.ts";
 import { dashboardApi } from "./dashboard.ts";
+import { schemas } from "./schemas.ts";
+import { listQueries, readQuery } from "./queries.ts";
+import { createLogger, type Logger, requestLog } from "./logging.ts";
+import { agentDocs } from "./agent-docs.ts";
+import { mcpRoutes } from "./mcp.ts";
+import { chargeRoutes } from "./charge-routes.ts";
+import { creditRoutes } from "./credit-routes.ts";
+import { agentRoutes, type ProvisionSettings, provisionSettingsFromEnv } from "./provision.ts";
 import { webApp } from "./web.ts";
 import { type Auth, createAuth } from "./auth.ts";
 import { clientIp, clientIpHeader, limitByIp, limited, type RateLimits, rateLimitsFromEnv, TokenBuckets } from "./rate-limit.ts";
-
-const decimal = z.string().regex(/^\d+(\.\d{1,9})?$/, "a non-negative decimal string with up to 9 places");
-/** Amounts in requests are integer strings of token base units (doc 04): "10000000" is 10 USDC. */
-const baseUnits = z.string().regex(/^\d{1,20}$/, "an integer string of token base units");
-const id = z.string().min(1).max(255);
-const props = z.record(z.string(), z.unknown()).optional();
-
-const schemas = {
-  check: z.object({
-    customerId: id,
-    featureId: id,
-    requiredBalance: decimal.optional(),
-    sendEvent: z.boolean().optional(),
-    idempotencyKey: id.optional(),
-    properties: props,
-    lock: z.object({ lockId: id, expiresAt: z.union([z.number().int(), z.iso.datetime()]) }).optional(),
-  }),
-  track: z.object({
-    customerId: id,
-    featureId: id,
-    value: decimal.default("1"),
-    idempotencyKey: id.optional(),
-    properties: props,
-    occurredAt: z.iso.datetime().optional(),
-  }),
-  finalize: z.object({
-    lockId: id,
-    action: z.enum(["confirm", "release"]),
-    overrideValue: decimal.optional(),
-    properties: props,
-  }),
-  attach: z.object({
-    customerId: id,
-    planId: id,
-    version: z.number().int().positive().optional(),
-    successUrl: z.url().optional(),
-    skipPayment: z.boolean().optional(),
-  }),
-  grant: z.object({
-    customerId: id,
-    featureId: id,
-    amount: decimal,
-    source: z.enum(["manual", "reward", "topup"]).optional(),
-    expiresAt: z.iso.datetime().nullable().optional(),
-  }),
-  customer: z.object({ name: z.string().nullable().optional(), email: z.email().nullable().optional() }),
-  preview: z.object({ customerId: id, planId: id, version: z.number().int().positive().optional() }),
-  topup: z.object({ customerId: id, featureId: id, amount: baseUnits, successUrl: z.url().optional() }),
-  portal: z.object({ customerId: id, returnUrl: z.url().optional() }),
-  portalAction: z.object({ action: z.enum(["cancel", "resume"]), subscriptionId: id, wallet: z.string().min(1).max(64) }),
-  portalChange: z.object({ planId: id, confirm: z.boolean().default(false) }),
-  portalTopUp: z.object({ featureId: id, amount: baseUnits }),
-  publish: z.object({ address: z.string().min(32).max(64) }),
-  webhook: z.object({ url: z.url() }),
-  checkoutTx: z.object({ wallet: z.string().min(1).max(64) }),
-  checkoutSubmit: z.object({ signedTransaction: z.string().min(1).max(4096) }),
-  pay: z.object({
-    request: z.object({
-      method: z.string().min(1).max(16),
-      url: z.url().max(4096),
-      headers: z.record(z.string(), z.string().max(16_384)).default({}),
-    }),
-    featureId: id,
-    value: decimal.optional(),
-    customerId: id.optional(),
-    idempotencyKey: id.optional(),
-    properties: props,
-    description: z.string().max(200).optional(),
-  }),
-  tokens: z.object({
-    customerId: id,
-    model: z.string().min(1).max(128),
-    usage: z.object({ input: decimal.optional(), output: decimal.optional(), cachedInput: decimal.optional() }),
-    idempotencyKey: id.optional(),
-    properties: props,
-    occurredAt: z.iso.datetime().optional(),
-  }),
-};
 
 type Vars = { Variables: { scope: Scope } };
 
@@ -169,6 +102,10 @@ export type AppOptions = {
   agents?: AgentPayments;
   /** Request limits (./rate-limit.ts); read from the environment when omitted, false turns them off. */
   rateLimits?: RateLimits | false;
+  /** Organizations for agents without an account (./provision.ts); read from the environment when omitted. */
+  provision?: ProvisionSettings;
+  /** Where requests and errors are logged (./logging.ts). Errors only when omitted. */
+  log?: Logger;
 };
 
 export function createApp(db: Db, opts: AppOptions = {}) {
@@ -181,14 +118,16 @@ export function createApp(db: Db, opts: AppOptions = {}) {
     return c;
   };
 
-  app.onError((err, c) => {
+  const log = opts.log ?? createLogger({ quiet: true });
+  app.use("*", requestLog(log)); // logs what onError answers with a 500
+  const onError: ErrorHandler = (err, c) => {
     if (err instanceof NummoError) {
       if (err.code === "rate_limited") c.header("Retry-After", String((err.details as { retryAfter?: number })?.retryAfter ?? 1));
       return c.json({ error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) } }, err.status as 400);
     }
-    console.error(err);
     return c.json({ error: { code: "internal", message: "internal error" } }, 500);
-  });
+  };
+  app.onError(onError);
   app.notFound((c) => c.json({ error: { code: "not_found", message: `no route for ${c.req.method} ${c.req.path}` } }, 404));
 
   app.get("/health", (c) => c.json({ ok: true }));
@@ -199,7 +138,7 @@ export function createApp(db: Db, opts: AppOptions = {}) {
       await (db as unknown as { $client: { query(q: string): Promise<unknown> } }).$client.query("select 1");
       return c.json({ ok: true, db: "ok", dbMs: Date.now() - started });
     } catch (err) {
-      console.error("health/deep: database check failed", err);
+      log.error("health/deep: database check failed", { error: err });
       return c.json({ ok: false, db: "down" }, 503);
     }
   });
@@ -225,6 +164,11 @@ export function createApp(db: Db, opts: AppOptions = {}) {
   app.post("/checkout/:id/transaction", async (c) => {
     const b = await body(c, schemas.checkoutTx);
     return c.json(await prepareCheckoutTransaction(db, chains, c.req.param("id"), b.wallet));
+  });
+  app.post("/checkout/:id/discount", async (c) => {
+    const b = await body(c, schemas.checkoutDiscount);
+    await setCheckoutDiscount(db, c.req.param("id"), b.code);
+    return c.json(await getCheckout(db, chains, c.req.param("id")));
   });
   app.post("/checkout/:id/submit", async (c) => {
     const b = await body(c, schemas.checkoutSubmit);
@@ -255,7 +199,12 @@ export function createApp(db: Db, opts: AppOptions = {}) {
 
   const auth = opts.auth ?? createAuth(db, { publicUrl: settings.publicUrl });
   app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
-  app.route("/dashboard/api", dashboardApi(db, chains, settings, auth));
+  const agents = opts.agents ?? new AgentPayments(db, {});
+  app.route("/dashboard/api", dashboardApi(db, chains, settings, auth, agents).onError(onError));
+
+  // Coding agents: an account without a sign-up, and the files that explain nummo to them.
+  app.route("/agent", agentRoutes(db, { publicUrl: settings.publicUrl, auth, ipHeader, settings: opts.provision ?? provisionSettingsFromEnv() }));
+  app.route("/", agentDocs(settings.publicUrl));
 
   // On-chain plan metadata URI.
   app.get("/p/:id", async (c) => {
@@ -265,7 +214,7 @@ export function createApp(db: Db, opts: AppOptions = {}) {
   });
 
   const v1 = new Hono<Vars>();
-  v1.use("*", async (c, next) => {
+  const authenticate: MiddlewareHandler<Vars> = async (c, next) => {
     const header = c.req.header("authorization") ?? "";
     const key = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     const scope = key ? await resolveApiKey(db, key) : null;
@@ -279,7 +228,9 @@ export function createApp(db: Db, opts: AppOptions = {}) {
     if (wait) limited(wait);
     c.set("scope", scope);
     await next();
-  });
+  };
+  v1.use("*", authenticate);
+  app.route("/mcp", mcpRoutes({ db, chains, settings, log, authenticate }));
 
   v1.post("/check", async (c) => {
     const b = await body(c, schemas.check);
@@ -296,7 +247,7 @@ export function createApp(db: Db, opts: AppOptions = {}) {
   });
 
   v1.post("/track/batch", async (c) => {
-    const b = await body(c, z.object({ events: z.array(schemas.track).min(1).max(1000) }));
+    const b = await body(c, schemas.trackBatch);
     const results = await trackBatch(
       db,
       c.get("scope"),
@@ -306,11 +257,12 @@ export function createApp(db: Db, opts: AppOptions = {}) {
   });
 
   // Agent payments (M4): serve from a balance, answer with a 402 challenge, or settle a payment.
-  const agents = opts.agents ?? new AgentPayments(db, {});
   v1.post("/pay", async (c) => {
     const b = await body(c, schemas.pay);
     return c.json(await agents.pay(c.get("scope"), b));
   });
+  v1.route("/", creditRoutes(db, agents, body));
+  v1.route("/", chargeRoutes(db, chains, body));
 
   // Per-model token pricing (M4).
   v1.post("/track/tokens", async (c) => {
@@ -318,7 +270,7 @@ export function createApp(db: Db, opts: AppOptions = {}) {
     return c.json(await trackTokens(db, c.get("scope"), { ...b, occurredAt: b.occurredAt ? new Date(b.occurredAt) : undefined }));
   });
   v1.post("/check/tokens", async (c) => {
-    const b = await body(c, schemas.tokens.pick({ customerId: true, model: true, usage: true }));
+    const b = await body(c, schemas.checkTokens);
     return c.json(await checkTokens(db, c.get("scope"), b));
   });
 
@@ -351,18 +303,17 @@ export function createApp(db: Db, opts: AppOptions = {}) {
     return c.json(await createPortalSession(db, c.get("scope"), b, settings.publicUrl), 201);
   });
 
-  v1.get("/customers", async (c) => {
-    const q = c.req.query();
-    return c.json(await listCustomers(db, c.get("scope"), { search: q.search, limit: q.limit ? Number(q.limit) : undefined, offset: q.offset ? Number(q.offset) : undefined }));
-  });
+  v1.get("/customers", async (c) => c.json(await listCustomers(db, c.get("scope"), readQuery(c.req.query(), listQueries.customers))));
   v1.get("/customers/:id", async (c) => c.json(await getCustomer(db, c.get("scope"), c.req.param("id"))));
   v1.put("/customers/:id", async (c) => {
     const b = await body(c, schemas.customer);
     return c.json(await upsertCustomer(db, c.get("scope"), { id: c.req.param("id"), ...b }));
   });
+  v1.delete("/customers/:id", async (c) => c.json(await deleteCustomer(db, c.get("scope"), c.req.param("id"))));
   v1.get("/customers/:id/invoices", async (c) => {
+    const q = readQuery(c.req.query(), listQueries.invoices);
     await getCustomer(db, c.get("scope"), c.req.param("id")); // 404 for an unknown customer
-    return c.json({ invoices: await listInvoices(db, c.get("scope"), c.req.param("id"), 100) });
+    return c.json(await listInvoicesPage(db, c.get("scope"), c.req.param("id"), q));
   });
 
   v1.get("/plans", async (c) => c.json(await listPlanVersions(db, c.get("scope"), chains[c.get("scope").env], settings.publicUrl)));
@@ -389,19 +340,15 @@ export function createApp(db: Db, opts: AppOptions = {}) {
     return c.json({ endpoint: null });
   });
 
-  v1.get("/events", async (c) => {
-    const q = c.req.query();
-    const date = (s?: string) => (s ? new Date(s) : undefined);
-    return c.json({
-      events: await listEvents(db, c.get("scope"), {
-        customerId: q.customerId,
-        featureId: q.featureId,
-        from: date(q.from),
-        to: date(q.to),
-        limit: q.limit ? Number(q.limit) : undefined,
-      }),
-    });
+  // For `nummo webhooks listen`: the same events, read instead of delivered.
+  v1.get("/webhook/events", async (c) => {
+    const { after, limit } = c.req.query();
+    const id = after === undefined ? undefined : /^(?:evt_)?(\d{1,18})$/.exec(after)?.[1];
+    if (after !== undefined && id === undefined) throw new NummoError("invalid_request", "after must be an event id");
+    return c.json({ events: await listWebhookEvents(db, c.get("scope"), { after: id === undefined ? undefined : BigInt(id), limit: Number(limit) || undefined }) });
   });
+
+  v1.get("/events", async (c) => c.json(await listEventsPage(db, c.get("scope"), readQuery(c.req.query(), listQueries.events))));
 
   v1.put("/config", async (c) => {
     const raw = await c.req.json().catch(() => {

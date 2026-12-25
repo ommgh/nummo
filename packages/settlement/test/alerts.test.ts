@@ -64,6 +64,26 @@ describe("loop failure alerts", () => {
   });
 });
 
+describe("settlement alerts", () => {
+  const quiet = { stuck: [], reverted: [], unconfirmed: [], errors: [] };
+  test("uncollectable money, reversed payments and unverifiable ones reach the operator", async () => {
+    const { alerts, sent } = setup();
+    const stuck = [{ env: "live" as const, subscriptionId: "sub_1", reason: "4 failed pull(s), last: transient InsufficientFundsForFee" }];
+    await alerts.settlement("live", { ...quiet, stuck });
+    await alerts.settlement("live", { ...quiet, stuck });
+    expect(sent.map((a) => [a.key, a.severity])).toEqual([["pulls:live", "critical"]]);
+    expect(sent[0]!.detail).toContain("sub_1: 4 failed pull(s)");
+    // A pass that could not look does not count as recovery.
+    await alerts.settlement("live", { ...quiet, errors: [{ subscriptionId: "x", error: "down" }] });
+    expect(sent).toHaveLength(1);
+    await alerts.settlement("live", quiet);
+    expect(sent.at(-1)).toMatchObject({ key: "pulls:live", severity: "resolved" });
+
+    await alerts.settlement("live", { ...quiet, reverted: [{ env: "live", paymentId: "pay_1", signature: "s1" }], unconfirmed: [{ env: "live", paymentId: "pay_2", signature: "s2" }] });
+    expect(sent.slice(-2).map((a) => a.key)).toEqual(["reverted:pay_1", "unconfirmed:live"]);
+  });
+});
+
 describe("heartbeat", () => {
   test("pings at most once a minute, and only when configured", async () => {
     const off = setup();

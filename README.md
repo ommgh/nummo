@@ -4,7 +4,7 @@ Open-source usage billing and entitlements, settled in stablecoins on Solana. Pl
 
 **Status:** milestones M1 (ledger core), M2 (settlement on devnet), M3 (product surface) and M4 (agent payments and per-model token pricing) are built and pass their devnet scenarios: subscriptions, renewals, overage, failed payments, upgrades with proration, scheduled downgrades, one-off and automatic top-ups, a customer portal, a merchant dashboard, agents paying per request over x402 and MPP, and AI model calls charged per token. Not yet run on mainnet. Results are in [docs/05-roadmap-and-grant.md](docs/05-roadmap-and-grant.md#m4-results-2026-11-18).
 
-**Start here:** the [quickstart](docs/guide/quickstart.md) charges a devnet wallet in under 30 minutes. The rest of the [guide](docs/guide/README.md) covers the pricing config, billing flows, and self-hosting on mainnet. The design is in [docs/](docs/README.md).
+**Start here:** the [quickstart](docs/guide/quickstart.md) charges a devnet wallet in under 30 minutes. The rest of the [guide](docs/guide/README.md) covers the pricing config, billing flows, and self-hosting. There is no hosted version yet. Coding agents can [set nummo up without an account](docs/guide/for-agents.md), and agents that use your API can [buy and spend credits](docs/guide/agent-credits.md). The design is in [docs/](docs/README.md).
 
 ## In your backend
 
@@ -39,7 +39,7 @@ pnpm dev:worker                                  # renewals, overage, retries, t
 
 Sign up at http://localhost:8787/sign-up, name your organization, and create a test key under **API keys**; then `pnpm nummo login --key nummo_sk_test_...`. For the website and dashboard with hot reload, run `pnpm dev:web` alongside the API and open http://localhost:5173.
 
-Settlement needs a puller wallet in `NUMMO_TEST_PULLER_KEY` (see [.env.example](.env.example)); the [quickstart](docs/guide/quickstart.md) walks through it. For containers: `docker compose --profile app up --build`, or see [self-hosting](docs/guide/deploy.md).
+Settlement needs a puller wallet in `NUMMO_TEST_PULLER_KEY` (see [.env.example](.env.example)); the [quickstart](docs/guide/quickstart.md) walks through it. For containers, set `NUMMO_PUBLIC_URL` and `BETTER_AUTH_SECRET` in `.env`, then `docker compose --profile app up --build`; see [self-hosting](docs/guide/deploy.md#docker).
 
 ## Layout
 
@@ -80,7 +80,7 @@ The db suite and the devnet scripts use their own databases (`nummo_test`, `numm
 
 ## Publishing the packages
 
-Five packages go to npm: `@usenummo/core`, `@usenummo/config`, `@usenummo/sdk`, `@usenummo/solana`, and the CLI as `nummo`. The rest (db, settlement, agents, the apps) are the server, which you run from this repository. Inside the workspace everything runs from `src/`; `pnpm build:packages` writes each package's `dist/` (JavaScript and type declarations), and `publishConfig` points the published copies at it.
+Five packages are on npm: `@usenummo/core`, `@usenummo/config`, `@usenummo/sdk`, `@usenummo/solana`, and the CLI as `nummo`. The rest (db, settlement, agents, the apps) are the server, which you run from this repository. Inside the workspace everything runs from `src/`; `pnpm build:packages` writes each package's `dist/` (JavaScript and type declarations), and `publishConfig` points the published copies at it.
 
 ```bash
 npm login                          # once; the @usenummo scope needs a free npm organization named usenummo

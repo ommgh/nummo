@@ -9,3 +9,4 @@ keys/
 
 # core dumps
 core.[0-9]*
+.firecrawl/

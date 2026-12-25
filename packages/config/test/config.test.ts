@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   ConfigError,
+  type ConfigInput,
   creditsPerToken,
   defineConfig,
   feature,
@@ -43,6 +44,60 @@ const pro = plan({
   ],
 });
 const example = defineConfig({ mint: "USDC", features: [sso, basicMessage, premiumMessage, credits], plans: [free, pro] });
+
+describe("autopay, trials and discounts", () => {
+  const tab = plan({ id: "tab", version: 1, name: "Tab", autopay: { cap: usdc("100"), period: "30d" } });
+  const doc = (over: Partial<ConfigInput>) => toDocument({ ...example, ...over });
+
+  test("an autopay plan's ceiling is its cap", () => {
+    const d = doc({ plans: [free, tab] });
+    expect(d.plans[1]).toMatchObject({ price: null, autopay: { cap: "100000000", periodHours: 720 }, trialHours: null, items: [] });
+    expect(onchainTerms(d.plans[1]!)).toEqual({ amount: usdc("100"), periodHours: 720 });
+    expect(validateDocument(JSON.parse(JSON.stringify(d)))).toEqual(d);
+  });
+
+  test("a trial and discounts leave the ceiling alone", () => {
+    const d = doc({ plans: [free, { ...pro, trial: "7d" }], discounts: [{ code: " launch-20 ", percentOff: "12.5", periods: 3, plans: ["pro"], maxRedemptions: 10, expiresAt: "2027-01-31" }] });
+    expect(d.plans[1]!.trialHours).toBe(168);
+    expect(onchainTerms(d.plans[1]!)!.amount).toBe(usdc("70"));
+    expect(d.discounts).toEqual([{ code: "LAUNCH-20", percentOff: "12.5", amountOff: null, periods: 3, plans: ["pro"], maxRedemptions: 10, expiresAt: "2027-01-31T00:00:00.000Z" }]);
+    expect(validateDocument(JSON.parse(JSON.stringify(d)))).toEqual(d);
+  });
+
+  test("documents written before them still validate", () => {
+    const d = JSON.parse(JSON.stringify(doc({})));
+    delete d.discounts;
+    for (const p of d.plans) {
+      delete p.autopay;
+      delete p.trialHours;
+    }
+    expect(validateDocument(d)).toEqual(doc({}));
+  });
+
+  const code = { code: "X1", periods: 1 } as const;
+  test.each<[string, Partial<ConfigInput>, RegExp]>([
+    ["autopay with a price", { plans: [{ ...pro, autopay: tab.autopay }] }, /both a price and autopay/],
+    ["autopay with overage", { plans: [{ ...tab, items: [pro.items[1]!] }] }, /cap is for POST \/v1\/charges only/],
+    ["an autopay cap of 0", { plans: [{ ...tab, autopay: { cap: 0n, period: "30d" } }] }, /cap must be greater than 0/],
+    ["autopay as the default plan", { plans: [{ ...tab, default: true }] }, /must be free/],
+    ["a trial on a free plan", { plans: [{ ...free, trial: "7d" }] }, /needs a price above 0/],
+    ["a trial on an autopay plan", { plans: [{ ...tab, trial: "7d" }] }, /needs a price above 0/],
+    ["a trial as long as the period", { plans: [{ ...pro, trial: "30d" }] }, /must be shorter than the period/],
+    ["a trial that is not a duration", { plans: [{ ...pro, trial: "a week" as "7d" }] }, /trial: invalid duration/],
+    ["a code with neither amount", { discounts: [code] }, /percentOff or amountOff/],
+    ["a code with both amounts", { discounts: [{ ...code, percentOff: 10, amountOff: 1n }] }, /percentOff or amountOff/],
+    ["more than 100%", { discounts: [{ ...code, percentOff: "100.1" }] }, /at most 100/],
+    ["0%", { discounts: [{ ...code, percentOff: 0 }] }, /above 0/],
+    ["the same code in another case", { discounts: [{ ...code, percentOff: 1 }, { ...code, code: "x1", percentOff: 2 }] }, /declared twice/],
+    ["a code for an unknown plan", { discounts: [{ ...code, percentOff: 1, plans: ["nope"] }] }, /unknown plan nope/],
+    ["a code for a plan with no price", { discounts: [{ ...code, percentOff: 1, plans: ["free"] }] }, /no base price/],
+    ["a code with a space", { discounts: [{ ...code, code: "A B", percentOff: 1 }] }, /letters, digits/],
+    ["0 periods", { discounts: [{ ...code, percentOff: 1, periods: 0 }] }, /discounts\.0\.periods/],
+    ["a bad expiry", { discounts: [{ ...code, percentOff: 1, expiresAt: "soon" }] }, /expiresAt/],
+  ])("rejects %s", (_name, over, message) => {
+    expect(() => doc(over)).toThrow(message);
+  });
+});
 
 describe("pricing config", () => {
   test("the doc 04 example is valid and serialises to strings", () => {

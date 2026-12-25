@@ -22,12 +22,14 @@ import {
   periodAt,
   type Proration,
   prorate,
+  divCeil,
   qty,
   topUpQuantity,
 } from "@usenummo/core";
-import type { ModelDoc, PayPerUseDoc, TopUpDoc } from "@usenummo/config";
+import type { DiscountDoc, ModelDoc, PayPerUseDoc, TopUpDoc } from "@usenummo/config";
 import type { Db, Scope } from "./client.ts";
 import { findPlanVersion } from "./catalog.ts";
+import { carriedDiscount, type DiscountTerms, discountAmount, findDiscount, periodIndex } from "./discounts.ts";
 import { NummoError } from "./errors.ts";
 import { newId } from "./ids.ts";
 import {
@@ -36,6 +38,7 @@ import {
   grants,
   invoiceLines,
   invoices,
+  ledgerEntries,
   plans,
   planVersions,
   settlementAttempts,
@@ -52,18 +55,26 @@ import {
   type PlanVersionRow,
   replacedBy,
   subPayload,
+  subscribeTerms,
 } from "./subscriptions.ts";
+import { inTrial, offeredTrial, trialCharge } from "./trials.ts";
 
 type LiveRow = Awaited<ReturnType<typeof liveSubscriptions>>[number];
 
-export type PlanChangeQuote = Proration & { periodStart: Date; periodEnd: Date };
+export type PlanChangeQuote = Proration & { periodStart: Date; periodEnd: Date; /** Taken off the new plan's base fee. */ discount: bigint };
+
+/** When a paid subscription next stops if nobody pays more: its trial's end, or its period's. */
+const paidUntil = (old: LiveRow, now: Date) => (inTrial(old.sub, now) ? old.sub.trialEndsAt! : periodAt(old.sub.periodAnchor, old.pv.periodHours!, now).end);
 
 /**
- * What changing `old` to `pv` costs now (see `prorate` in the core). Throws
- * `plan_change_blocked` when the change cannot be priced safely: a failed
- * payment, or the current period's base fee not collected yet.
+ * What changing `old` to `pv` costs now. The direction comes from the list
+ * prices (see `prorate` in the core). The credit is the unused part of what was
+ * really paid for the current period: after a discount or a trial that is less
+ * than the base fee. Throws `plan_change_blocked` when the change cannot be
+ * priced safely: a failed payment, or the current period's base fee not
+ * collected yet.
  */
-export async function quotePlanChange(ctx: CustomerCtx, old: LiveRow, pv: PlanVersionRow): Promise<PlanChangeQuote> {
+export async function quotePlanChange(ctx: CustomerCtx, old: LiveRow, pv: PlanVersionRow, discount: DiscountTerms | null = null): Promise<PlanChangeQuote> {
   const s = old.sub;
   if (s.status === "past_due") {
     throw new NummoError("plan_change_blocked", "A payment on the current plan failed. Settle it before changing plans.");
@@ -76,24 +87,57 @@ export async function quotePlanChange(ctx: CustomerCtx, old: LiveRow, pv: PlanVe
     .limit(1);
   if (inflight) throw new NummoError("plan_change_blocked", "A payment on the current plan is being confirmed. Try again in a minute.");
 
+  const trial = inTrial(s, ctx.now);
   const [base] = await ctx.tx
-    .select({ status: invoices.status })
+    .select({ id: invoices.id, status: invoices.status })
     .from(invoices)
     .where(and(eq(invoices.subscriptionId, s.id), eq(invoices.periodStart, period.start), inArray(invoices.kind, ["activation", "renewal"])));
-  const periodPaid = base?.status === "paid";
-  if (!periodPaid && old.pv.baseAmount > 0n) {
+  if (!trial && base?.status !== "paid" && old.pv.baseAmount > 0n) {
     throw new NummoError("plan_change_blocked", "This period's payment on the current plan has not been collected yet. Try again in a few minutes.");
   }
-  const p = prorate({
+  // The unused part of what this period cost. A proration line is not subtracted: that credit was paid for, on the plan before.
+  let credit = 0n;
+  if (base?.status === "paid") {
+    const lines = await ctx.tx
+      .select({ kind: invoiceLines.kind, amount: invoiceLines.amount })
+      .from(invoiceLines)
+      .where(and(eq(invoiceLines.invoiceId, base.id), inArray(invoiceLines.kind, ["base", "discount", "trial"])));
+    const paid = lines.reduce((sum, l) => sum + l.amount, 0n);
+    // After a trial the payment covers the rest of the period, not all of it.
+    const from = lines.some((l) => l.kind === "trial") && s.trialEndsAt ? s.trialEndsAt : period.start;
+    const len = period.end.getTime() - from.getTime();
+    const left = Math.min(Math.max(period.end.getTime() - ctx.now.getTime(), 0), len);
+    if (paid > 0n && len > 0) credit = divCeil(paid * BigInt(left), BigInt(len));
+  }
+  const byPrice = prorate({
     from: { base: old.pv.baseAmount, periodHours: old.pv.periodHours! },
     to: { base: pv.baseAmount, periodHours: pv.periodHours! },
     periodStart: period.start,
     periodEnd: period.end,
-    periodPaid,
+    periodPaid: false,
     now: ctx.now,
   });
-  return { ...p, periodStart: period.start, periodEnd: period.end };
+  const off = discountAmount(discount, pv.baseAmount, 0);
+  const dueNow = pv.baseAmount - off - credit;
+  const window = { periodStart: period.start, periodEnd: period.end };
+  // A credit larger than the new fee would be lost, so that change waits for the period end too.
+  if (byPrice.direction === "upgrade" && dueNow >= 0n) return { direction: "upgrade", credit, dueNow, discount: off, effectiveAt: ctx.now, ...window };
+  return { direction: "downgrade", credit: 0n, dueNow: 0n, discount: 0n, effectiveAt: paidUntil(old, ctx.now), ...window };
 }
+
+/** The discount a plan change starts with: the code given, or what is left of the one on the current plan. */
+async function changeDiscount(ctx: CustomerCtx, old: LiveRow, pv: PlanVersionRow, code: string | undefined, entered?: DiscountTerms | null): Promise<DiscountTerms | null> {
+  if (code !== undefined) return findDiscount(ctx, code, pv);
+  // A code entered on the checkout wins. A kept one is worked out again: its periods run on.
+  if (entered && !entered.carried) return entered;
+  const used = inTrial(old.sub, ctx.now) ? 0 : periodIndex(old.sub, old.pv.periodHours!, ctx.now) + 1;
+  return carriedDiscount(ctx.tx, old.sub.id, pv, used);
+}
+
+const laterCode = (at: Date) =>
+  new NummoError("discount_not_available", `This change takes effect on ${at.toISOString().slice(0, 10)}. Enter the code at the checkout you get then.`, {
+    reason: "scheduled",
+  });
 
 /** The live main plan, or the add-on version, that attaching `pv` would replace, and whether it is paid. */
 async function changeContext(ctx: CustomerCtx, pv: PlanVersionRow) {
@@ -113,8 +157,10 @@ export type AttachInput = {
   version?: number;
   /** Where the checkout sends the customer after a successful payment. */
   successUrl?: string;
-  /** Test environment only: activate a paid plan without a payment, for tests and demos. */
+  /** Test environment only: activate a paid plan without a payment, for tests and demos. No trial, no discount. */
   skipPayment?: boolean;
+  /** A code from `discounts` in the pricing config. */
+  discountCode?: string;
 };
 
 export type AttachResult = {
@@ -124,6 +170,10 @@ export type AttachResult = {
   alreadyAttached: boolean;
   /** For an upgrade: the credit for the unused part of the current period, and what is due now. */
   proration?: { credit: string; dueNow: string };
+  /** The discount the checkout applies: a code just given, or one kept from the current plan. */
+  discount?: { code: string; amount: string; periods: number | "forever" };
+  /** The checkout starts with a trial: nothing is charged at signing, and this much when it ends. */
+  trial?: { hours: number; firstCharge: string };
   /** For a scheduled downgrade: when it takes effect. */
   effectiveAt?: string;
   replaced?: string[];
@@ -171,14 +221,17 @@ export async function attach(db: Db, scope: Scope, input: AttachInput, opts: { p
         // Already cancelled on-chain: it ends at its period end, then this plan starts.
         return schedule(ctx, paidOld, pv, paidOld.sub.cancelAt);
       }
-      const quote = paid ? await quotePlanChange(ctx, paidOld, pv) : null;
+      const open = paid ? await openCheckout(ctx, pv.id, "change") : null;
+      if (open?.status === "submitted") return pendingResult(base, open, pv);
+      const discount = paid ? await changeDiscount(ctx, paidOld, pv, input.discountCode, open?.discount as DiscountTerms | null) : null;
+      const quote = paid ? await quotePlanChange(ctx, paidOld, pv, discount) : null;
       if (!quote || quote.direction === "downgrade") {
-        const at = quote?.effectiveAt ?? periodAt(paidOld.sub.periodAnchor, paidOld.pv.periodHours!, ctx.now).end;
+        const at = quote?.effectiveAt ?? paidUntil(paidOld, ctx.now);
+        if (input.discountCode !== undefined) throw laterCode(at);
         return schedule(ctx, paidOld, pv, at);
       }
       if (!paidOld.sub.wallet) throw new NummoError("plan_change_blocked", "the current plan has no wallet on record");
-      const open = await openCheckout(ctx, pv.id, "change");
-      if (open) return pendingResult(base, open, quote);
+      if (open) return pendingResult(base, await repriceCheckout(ctx, open, { amount: quote.dueNow, trialHours: null, discount, proration: quoteJson(quote) }), pv);
       const subscriptionId = newId("sub");
       await ctx.tx.insert(subscriptions).values({
         id: subscriptionId,
@@ -201,20 +254,27 @@ export async function attach(db: Db, scope: Scope, input: AttachInput, opts: { p
           // The wallet paying for the current plan must sign: it cancels that subscription.
           wallet: paidOld.sub.wallet,
           amount: quote.dueNow,
+          discount,
           proration: quoteJson(quote),
           successUrl: input.successUrl ?? null,
           expiresAt: new Date(ctx.now.getTime() + CHECKOUT_TTL_MS),
         })
         .returning();
-      return pendingResult(base, session!, quote);
+      return pendingResult(base, session!, pv);
     }
 
     if (paid && !skip) {
       const open = await openCheckout(ctx, pv.id, "subscribe");
-      if (open) return pendingResult(base, open, null);
-      const { subscriptionId, sessionId } = await createSubscribeCheckout(ctx, pv, { successUrl: input.successUrl });
-      return { subscriptionId, status: "pending", checkoutUrl: `${base}/checkout/${sessionId}`, alreadyAttached: false };
+      if (open?.status === "submitted") return pendingResult(base, open, pv);
+      // A code typed on an open checkout stays there unless this call brings another.
+      const discount = input.discountCode !== undefined ? await findDiscount(ctx, input.discountCode, pv) : ((open?.discount ?? null) as DiscountTerms | null);
+      const trialHours = await offeredTrial(ctx, pv);
+      if (open) return pendingResult(base, await repriceCheckout(ctx, open, subscribeTerms(pv, trialHours, discount)), pv);
+      const { sessionId } = await createSubscribeCheckout(ctx, pv, { successUrl: input.successUrl, trialHours, discount });
+      const [session] = await ctx.tx.select().from(checkoutSessions).where(eq(checkoutSessions.id, sessionId));
+      return pendingResult(base, session!, pv);
     }
+    if (input.discountCode !== undefined && !skip) await findDiscount(ctx, input.discountCode, pv); // refuses: a free plan has no price to discount
 
     const id = newId("sub");
     await ctx.tx.insert(subscriptions).values({ id, ...scope, customerId: input.customerId, planVersionId: pv.id, status: "active", periodAnchor: ctx.now });
@@ -231,14 +291,88 @@ const quoteJson = (q: PlanChangeQuote) => ({
   periodEnd: q.periodEnd.toISOString(),
 });
 
-function pendingResult(base: string, s: typeof checkoutSessions.$inferSelect, quote: PlanChangeQuote | null): AttachResult {
+type SessionRow = typeof checkoutSessions.$inferSelect;
+export type CheckoutTerms = { amount: bigint; trialHours: number | null; discount: DiscountTerms | null; proration?: unknown };
+
+/**
+ * New terms for a checkout nobody has signed yet. A transaction already built
+ * for the old terms is forgotten, so a copy signed late is refused.
+ */
+export async function repriceCheckout(ctx: CustomerCtx, s: SessionRow, terms: CheckoutTerms): Promise<SessionRow> {
+  if (sameDiscount(s.discount as DiscountTerms | null, terms.discount) && s.trialHours === terms.trialHours) {
+    // A plan change is priced again when the wallet asks for its transaction, so a credit that shrank meanwhile is not new terms.
+    if (s.kind === "change") return { ...s, ...terms };
+    if (s.amount === terms.amount) return s;
+  }
+  const [u] = await ctx.tx
+    .update(checkoutSessions)
+    .set({ ...terms, message: null, lastValidBlockHeight: null })
+    .where(and(eq(checkoutSessions.id, s.id), eq(checkoutSessions.status, "open")))
+    .returning();
+  if (!u) throw new NummoError("checkout_closed", "this checkout was already submitted");
+  return u;
+}
+
+const sameDiscount = (a: DiscountTerms | null, b: DiscountTerms | null) =>
+  a?.code === b?.code && a?.percentOff === b?.percentOff && a?.amountOff === b?.amountOff && a?.periods === b?.periods;
+
+/** The discount and trial of a checkout or preview, as the API shows them. */
+function termsJson(pv: PlanVersionRow, trialHours: number | null, discount: DiscountTerms | null) {
+  return {
+    ...(discount ? { discount: { code: discount.code, amount: formatBaseUnits(discountAmount(discount, pv.baseAmount, 0)), periods: discount.periods } } : {}),
+    ...(trialHours !== null ? { trial: { hours: trialHours, firstCharge: formatBaseUnits(trialCharge(pv, trialHours, discount).due) } } : {}),
+  };
+}
+
+function pendingResult(base: string, s: SessionRow, pv: PlanVersionRow): AttachResult {
+  const quote = s.kind === "change" ? (s.proration as { credit: string } | null) : null;
   return {
     subscriptionId: s.subscriptionId,
     status: "pending",
     checkoutUrl: `${base}/checkout/${s.id}`,
     alreadyAttached: false,
-    ...(quote ? { proration: { credit: formatBaseUnits(quote.credit), dueNow: formatBaseUnits(quote.dueNow) } } : {}),
+    ...(quote ? { proration: { credit: formatBaseUnits(BigInt(quote.credit)), dueNow: formatBaseUnits(s.amount) } } : {}),
+    ...termsJson(pv, s.trialHours, s.discount as DiscountTerms | null),
   };
+}
+
+/** The code box on the checkout page: apply a code to an open checkout, or remove the one on it with null. */
+export async function setCheckoutDiscount(db: Db, sessionId: string, code: string | null) {
+  const [row] = await db
+    .select({ s: checkoutSessions, pv: planVersions })
+    .from(checkoutSessions)
+    .leftJoin(planVersions, eq(planVersions.id, checkoutSessions.planVersionId))
+    .where(eq(checkoutSessions.id, sessionId));
+  if (!row) throw new NummoError("checkout_not_found", "checkout not found");
+  const { pv } = row;
+  if (!pv) throw new NummoError("discount_not_available", "A code cannot be used on this purchase.", { reason: "plan" });
+  await inCustomerTx(
+    db,
+    { orgId: row.s.orgId, env: row.s.env },
+    row.s.customerId,
+    async (ctx) => {
+      const [s] = await ctx.tx.select().from(checkoutSessions).where(eq(checkoutSessions.id, sessionId));
+      if (s!.status !== "open" || s!.expiresAt <= ctx.now) throw new NummoError("checkout_closed", `this checkout is ${s!.status === "open" ? "expired" : s!.status}`);
+      const kept = (s!.discount as DiscountTerms | null)?.carried ? (s!.discount as DiscountTerms) : null;
+      const discount = code === null ? kept : await findDiscount(ctx, code, pv, s!.subscriptionId);
+      await repriceCheckout(ctx, s!, await checkoutTerms(ctx, s!, pv, { trialHours: s!.trialHours, discount }));
+    },
+    { create: false },
+  );
+}
+
+/** Price an open checkout with these terms now. */
+export async function checkoutTerms(ctx: CustomerCtx, s: SessionRow, pv: PlanVersionRow, t: Pick<CheckoutTerms, "trialHours" | "discount">): Promise<CheckoutTerms> {
+  if (s.kind !== "change") return subscribeTerms(pv, t.trialHours, t.discount);
+  const old = (await liveSubscriptions(ctx)).find((l) => l.sub.id === s.replacesSubscriptionId);
+  if (!old) throw new NummoError("checkout_closed", "the plan this checkout replaces is no longer active");
+  const discount = await changeDiscount(ctx, old, pv, undefined, t.discount);
+  const q = await quotePlanChange(ctx, old, pv, discount);
+  if (q.direction !== "upgrade") {
+    if (discount && !discount.carried) throw laterCode(q.effectiveAt);
+    throw new NummoError("checkout_closed", "this change now takes effect at the period end; start it again");
+  }
+  return { amount: q.dueNow, trialHours: null, discount, proration: quoteJson(q) };
 }
 
 /** Reuse an open checkout for the same plan version, so retries do not pile up pending subscriptions. */
@@ -272,7 +406,7 @@ async function schedule(ctx: CustomerCtx, old: LiveRow, pv: PlanVersionRow, at: 
 }
 
 /** POST /v1/preview: what attaching a plan would do and cost, without changing anything. */
-export async function preview(db: Db, scope: Scope, input: { customerId: string; planId: string; version?: number }) {
+export async function preview(db: Db, scope: Scope, input: { customerId: string; planId: string; version?: number; discountCode?: string }) {
   return inCustomerTx(db, scope, input.customerId, async (ctx) => {
     const pv = await findPlanVersion(ctx.tx, scope, input.planId, input.version);
     const { same, paidOld, replaced } = await changeContext(ctx, pv);
@@ -286,14 +420,17 @@ export async function preview(db: Db, scope: Scope, input: { customerId: string;
     const from = replaced[0] ? { planId: replaced[0].pv.planId, version: replaced[0].pv.version, subscriptionId: replaced[0].sub.id } : null;
     if (same) return { change: "none" as const, plan: target, from: null, dueNow: "0", credit: "0", effectiveAt: ctx.now.toISOString(), signatureRequired: false };
     if (paidOld && isPaid(pv)) {
+      const discount = await changeDiscount(ctx, paidOld, pv, input.discountCode);
       let q: PlanChangeQuote;
       try {
-        q = await quotePlanChange(ctx, paidOld, pv);
+        q = await quotePlanChange(ctx, paidOld, pv, discount);
       } catch (e) {
         if (e instanceof NummoError) return { change: "blocked" as const, plan: target, from, reason: e.message, dueNow: "0", credit: "0", effectiveAt: null, signatureRequired: false };
         throw e;
       }
+      if (q.direction === "downgrade" && input.discountCode !== undefined) throw laterCode(q.effectiveAt);
       return {
+        ...termsJson(pv, null, q.direction === "upgrade" ? discount : null),
         change: q.direction,
         plan: target,
         from,
@@ -305,14 +442,18 @@ export async function preview(db: Db, scope: Scope, input: { customerId: string;
       };
     }
     if (paidOld) {
-      const at = paidOld.sub.cancelAt ?? periodAt(paidOld.sub.periodAnchor, paidOld.pv.periodHours!, ctx.now).end;
+      if (input.discountCode !== undefined) await findDiscount(ctx, input.discountCode, pv);
+      const at = paidOld.sub.cancelAt ?? paidUntil(paidOld, ctx.now);
       return { change: "downgrade" as const, plan: target, from, dueNow: "0", credit: "0", effectiveAt: at.toISOString(), signatureRequired: false };
     }
+    const discount = input.discountCode === undefined ? null : await findDiscount(ctx, input.discountCode, pv);
+    const terms = subscribeTerms(pv, isPaid(pv) ? await offeredTrial(ctx, pv) : null, discount);
     return {
+      ...termsJson(pv, terms.trialHours, discount),
       change: "new" as const,
       plan: target,
       from,
-      dueNow: formatBaseUnits(pv.baseAmount),
+      dueNow: formatBaseUnits(terms.amount),
       credit: "0",
       effectiveAt: ctx.now.toISOString(),
       signatureRequired: isPaid(pv),
@@ -329,6 +470,7 @@ export async function loadEnvSettings(db: Db, scope: Scope) {
     topUps: (row?.topUps ?? []) as TopUpDoc[],
     payPerUse: (row?.payPerUse ?? []) as PayPerUseDoc[],
     models: (row?.models ?? []) as ModelDoc[],
+    discounts: (row?.discounts ?? []) as DiscountDoc[],
   };
 }
 
@@ -385,8 +527,47 @@ export async function createTopUp(db: Db, scope: Scope, input: TopUpInput, opts:
   });
 }
 
-/** Grant a purchased balance. It never expires and is used after plan grants (rule 3). */
-export async function grantTopUp(ctx: CustomerCtx, featureId: string, quantity: string) {
+/** The grant a top-up invoice paid for, if it was made. */
+async function topUpGrants(ctx: CustomerCtx, invoiceId: string) {
+  return ctx.tx
+    .select()
+    .from(grants)
+    .where(
+      and(
+        eq(grants.orgId, ctx.scope.orgId),
+        eq(grants.env, ctx.scope.env),
+        eq(grants.customerId, ctx.customerId),
+        eq(grants.source, "topup"),
+        eq(grants.invoiceId, invoiceId),
+      ),
+    );
+}
+
+/** Correct a grant's balance with an entry of its own, so rule 2 (remaining = amount + entries) still holds. */
+async function adjustGrant(ctx: CustomerCtx, grantId: string, featureId: string, delta: bigint) {
+  await ctx.tx
+    .update(grants)
+    .set({ remaining: sql`${grants.remaining} + ${formatQty(delta)}::numeric` })
+    .where(eq(grants.id, grantId));
+  await ctx.tx.insert(ledgerEntries).values({ ...ctx.scope, customerId: ctx.customerId, featureId, grantId, delta: formatQty(delta), reason: "adjustment" });
+}
+
+/**
+ * Grant a purchased balance. It never expires and is used after plan grants (rule 3).
+ * An invoice grants once: if its payment was reversed and then collected again,
+ * the customer gets back what the reversal took, not a second full grant.
+ */
+export async function grantTopUp(ctx: CustomerCtx, featureId: string, quantity: string, invoiceId?: string) {
+  const prior = invoiceId ? (await topUpGrants(ctx, invoiceId)).find((g) => g.featureId === featureId) : undefined;
+  if (prior) {
+    const [r] = await ctx.tx
+      .select({ v: sql<string>`coalesce(sum(${ledgerEntries.delta}), 0)::text` })
+      .from(ledgerEntries)
+      .where(and(eq(ledgerEntries.grantId, prior.id), eq(ledgerEntries.reason, "adjustment")));
+    const taken = -qty(r!.v);
+    if (taken > 0n) await adjustGrant(ctx, prior.id, featureId, taken);
+    return prior.id;
+  }
   const id = newId("grt");
   await ctx.tx.insert(grants).values({
     id,
@@ -398,9 +579,21 @@ export async function grantTopUp(ctx: CustomerCtx, featureId: string, quantity: 
     remaining: quantity,
     resetHours: null,
     expiresAt: null,
+    invoiceId: invoiceId ?? null,
     createdAt: ctx.now,
   });
   return id;
+}
+
+/**
+ * The payment behind a top-up turned out not to exist: take back what is left of
+ * its balance. What the customer already used stays used; no balance goes negative.
+ */
+export async function reverseTopUp(ctx: CustomerCtx, invoiceId: string) {
+  for (const g of await topUpGrants(ctx, invoiceId)) {
+    const left = qty(g.remaining);
+    if (left > 0n) await adjustGrant(ctx, g.id, g.featureId, -left);
+  }
 }
 
 // ------------------------------------------------------------------ automatic top-ups

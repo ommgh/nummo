@@ -50,6 +50,7 @@ export function Landing() {
         <Problem />
         <HowItWorks />
         <ThreeCalls />
+        <Agents />
         <PricingModels />
         <Features />
         <Numbers />
@@ -125,6 +126,7 @@ function Nav() {
   const [open, setOpen] = useState(false);
   const links = [
     { href: "#how", label: "How it works" },
+    { href: "#agents", label: "Agents" },
     { href: "#models", label: "Pricing models" },
     { href: "#features", label: "Features" },
     { href: "#faq", label: "FAQ" },
@@ -196,7 +198,7 @@ const HERO_CODE = [
   {
     name: "check.ts",
     code: `// Can this customer use the feature right now?
-const { allowed, balance } = await nummo.check({
+const { allowed, available } = await nummo.check({
   customerId: "user_123",
   featureId: "premium_message",
 });
@@ -455,6 +457,8 @@ function Arrow({ label }: { label: string }) {
 
 const CONFIG_CODE = `import { defineConfig, feature, plan, usdc } from "@usenummo/config";
 
+const basic = feature({ id: "basic_message", type: "metered" });
+const premium = feature({ id: "premium_message", type: "metered" });
 const credits = feature({
   id: "credits",
   type: "credit_system",
@@ -465,7 +469,7 @@ const credits = feature({
 });
 
 export default defineConfig({
-  features: [credits],
+  features: [basic, premium, credits],
   plans: [
     plan({
       id: "pro",
@@ -513,24 +517,103 @@ function ThreeCalls() {
   );
 }
 
+// ---------------------------------------------------------------- agents
+
+const AGENT_CODE = [
+  {
+    name: "sell.ts",
+    code: `// Your API: sell credits to agents, and serve calls paid with them.
+const publicUrl = "https://api.example.com";
+
+app.post("/credits", nummo.creditStore({
+  featureId: "credits",
+  publicUrl,
+}).hono());
+
+const gate = nummo.paywall({
+  featureId: "premium_message",
+  publicUrl,
+  creditsUrl: "/credits",
+});
+app.post("/agent/chat", gate.hono(), handler);`,
+  },
+  {
+    name: "buy.ts",
+    code: `// The agent: one payment from its wallet, over x402 or MPP...
+const res = await wallet.fetch(
+  "https://api.example.com/credits?amount=5",
+  { method: "POST" },
+);
+const { key } = await res.json();
+
+// ...then ordinary requests. No transaction per call.
+await fetch("https://api.example.com/agent/chat", {
+  method: "POST",
+  headers: { authorization: \`Bearer \${key}\` },
+  body: JSON.stringify({ message: "hi" }),
+});`,
+  },
+  {
+    name: "budget.ts",
+    code: `// Give an agent part of a customer's balance, with a limit.
+const { key } = await nummo.keys.create({
+  customerId: "user_123",
+  name: "research agent",
+  maxPerRequest: "10",
+  budget: { amount: "500", window: "day" },
+});`,
+  },
+];
+
+function Agents() {
+  const points = [
+    { icon: <WalletIcon />, tile: "bg-plum text-volt", title: "Pay once, call many times", body: "An agent buys a credit pack with USDC from its wallet. No account, no card, no browser. After that, calls draw on the balance." },
+    { icon: <GaugeIcon />, tile: "bg-volt text-plum", title: "Budgets that hold", body: "Limit a key per request and per hour, day or month. Past the limit it is refused, not billed." },
+    { icon: <StackIcon />, tile: "bg-lavender text-plum", title: "One ledger for people and agents", body: "Subscribers, signed-in users and wallets share the same balances, prices and dashboard." },
+  ];
+  return (
+    <Sheet id="agents" label="AI agents" meta="04 · Agents that pay" tone="haze">
+      <SectionHead
+        eyebrow="04 · AI agents"
+        intro="Agents can hold a wallet but not a card. nummo speaks x402 and MPP, the open protocols for paying over HTTP, and adds the balance they leave out."
+        title="Let agents buy your credits."
+      />
+      <div className="mt-14 grid grid-cols-1 gap-10 xl:grid-cols-[1.25fr_1fr] xl:gap-12">
+        <CodeWindow tabs={AGENT_CODE} />
+        <ul className="grid content-start gap-px self-start border bg-border">
+          {points.map((b) => (
+            <li className="flex gap-4 bg-paper p-5" key={b.title}>
+              <IconTile className={b.tile}>{b.icon}</IconTile>
+              <div>
+                <h3 className="font-medium text-lg tracking-tight">{b.title}</h3>
+                <p className="mt-1 text-muted-foreground text-sm leading-relaxed">{b.body}</p>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </Sheet>
+  );
+}
+
 // ---------------------------------------------------------------- pricing models
 
 function PricingModels() {
   // The guide's "Primary logo" grounds: plum, volt, haze, white, plus lavender and mist.
   const models = [
-    { icon: <ArrowsClockwiseIcon />, title: "Subscriptions", body: "Flat fees on any period, in hours or days. Renewed by pull, no card on file.", cls: "bg-plum text-white", sub: "text-white/75", tile: "bg-volt text-plum" },
+    { icon: <ArrowsClockwiseIcon />, title: "Subscriptions", body: "Flat fees on any period, with free trials and discount codes. Renewed by pull, no card on file.", cls: "bg-plum text-white", sub: "text-white/75", tile: "bg-volt text-plum" },
     { icon: <ChartLineUpIcon />, title: "Usage-based", body: "Pay as you go per call, token or minute. Overage is pulled once it reaches your threshold.", cls: "bg-volt text-plum", sub: "text-plum/75", tile: "bg-plum text-volt" },
     { icon: <CoinsIcon />, title: "Credits", body: "One balance many features draw from, at different rates. Perfect for AI models.", cls: "bg-lavender text-plum", sub: "text-plum/75", tile: "bg-plum text-volt" },
     { icon: <PlusCircleIcon />, title: "Top-ups", body: "One-off credit packs, or automatic refills when a balance runs low, within a cap.", cls: "bg-haze text-plum", sub: "text-plum/70", tile: "bg-plum text-volt" },
-    { icon: <StackIcon />, title: "Hybrid plans", body: "Base fee plus included usage plus metered overage, with a spend cap per period.", cls: "bg-mist text-white", sub: "text-white/80", tile: "bg-white text-mist" },
-    { icon: <CubeIcon />, title: "Free tiers & add-ons", body: "A default free plan for everyone, and add-ons that stack on top of the main plan.", cls: "border bg-paper text-ink", sub: "text-muted-foreground", tile: "bg-plum text-volt" },
+    { icon: <StackIcon />, title: "Hybrid plans", body: "A free tier, a base fee with included usage, metered overage under a cap, and add-ons on top.", cls: "bg-mist text-white", sub: "text-white/80", tile: "bg-white text-mist" },
+    { icon: <CubeIcon />, title: "Autopay for your own bills", body: "Already have billing? Customers sign one monthly cap, and you collect each invoice in USDC with one API call.", cls: "border bg-paper text-ink", sub: "text-muted-foreground", tile: "bg-plum text-volt" },
   ];
   return (
-    <Sheet id="models" label="Pricing models" meta="04 · Plans that fit">
+    <Sheet id="models" label="Pricing models" meta="05 · Plans that fit">
       <SectionHead
-        eyebrow="04 · Pricing models"
-        intro="Whatever you sell, it fits in a plan. Upgrades are prorated and charged now; downgrades wait for the period to end. All of it enforced by the ceiling your customer signed."
-        title="Any pricing model. Seriously."
+        eyebrow="05 · Pricing models"
+        intro="Combine them in one plan. Per-seat pricing and discount codes are not built yet. Upgrades are prorated and charged now; downgrades wait for the period to end. All of it enforced by the ceiling your customer signed."
+        title="Flat, metered, credits, or all three."
       />
       <div className="mt-14 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {models.map((m, i) => (
@@ -562,9 +645,9 @@ function Features() {
     { icon: <TerminalWindowIcon />, title: "CLI and SDK", body: "Typed TypeScript SDK, a CLI for config, plans and wallets, and test and live environments like Stripe." },
   ];
   return (
-    <Sheet id="features" label="Features" meta="05 · What's included" tone="haze">
+    <Sheet id="features" label="Features" meta="06 · What's included" tone="haze">
       <SectionHead
-        eyebrow="05 · Features"
+        eyebrow="06 · Features"
         intro="The parts every usage-priced product needs, done once, properly, and open source."
         title="Everything you need for AI and usage billing."
       />
@@ -697,18 +780,22 @@ function Faq() {
     },
     {
       q: "Can I self-host it?",
-      a: "Yes. nummo is two Node processes and a Postgres database, with a Dockerfile. The hosted version and a self-hosted one run the same code.",
+      a: "Yes. nummo is two Node processes and a Postgres database, with a Dockerfile. Running your own copy is the way to use it today: there is no hosted service yet.",
+    },
+    {
+      q: "Has it handled real money?",
+      a: "Not yet. nummo has only run on Solana devnet, with test tokens. Live keys are built to settle in USDC on mainnet, but nobody has done that so far. If you go first, work through the checklist in the self-hosting guide and start with small amounts.",
     },
     {
       q: "Which networks and stablecoins?",
-      a: "USDC on Solana mainnet for live keys, and devnet USDC for test keys, so you can build the whole flow without real money. Other stablecoins are on the roadmap.",
+      a: "Test keys use devnet USDC, so you can build the whole flow without real money. Live keys use USDC on Solana mainnet. Other stablecoins are on the roadmap.",
     },
   ];
   return (
-    <Sheet id="faq" label="FAQ" meta="06 · Questions">
+    <Sheet id="faq" label="FAQ" meta="07 · Questions">
       <div className="grid grid-cols-1 gap-10 xl:grid-cols-[1fr_1.6fr]">
         <div>
-          <Eyebrow className="lg:hidden">06 · FAQ</Eyebrow>
+          <Eyebrow className="lg:hidden">07 · FAQ</Eyebrow>
           <h2 className="mt-4 text-balance font-medium text-[2.5rem] leading-[1.02] tracking-[-0.04em] md:text-6xl lg:mt-0">Questions, answered.</h2>
         </div>
         <Accordion className="border-t" collapsible type="single">
@@ -763,7 +850,7 @@ function FinalCta() {
 export function Footer() {
   const cols = [
     { title: "Product", links: [["How it works", "/#how"], ["Pricing models", "/#models"], ["Features", "/#features"], ["Dashboard", "/dashboard"]] },
-    { title: "Developers", links: [["Quickstart", `${DOCS}/quickstart.md`], ["Pricing config", `${DOCS}/pricing-config.md`], ["Billing flows", `${DOCS}/billing-flows.md`], ["Self-hosting", `${DOCS}/deploy.md`]] },
+    { title: "Developers", links: [["Quickstart", `${DOCS}/quickstart.md`], ["Pricing config", `${DOCS}/pricing-config.md`], ["Billing flows", `${DOCS}/billing-flows.md`], ["Self-hosting", `${DOCS}/deploy.md`], ["For coding agents", "/skill.md"]] },
     { title: "Project", links: [["GitHub", GITHUB], ["Settlement design", `${GITHUB}/blob/master/docs/03-solana-settlement.md`], ["Licence (Apache-2.0)", `${GITHUB}/blob/master/LICENSE`], ["Terms of Service", "/terms"], ["Privacy Policy", "/privacy"]] },
   ];
   return (
@@ -780,7 +867,8 @@ export function Footer() {
               <ul className="grid gap-2.5 text-sm">
                 {c.links.map(([label, href]) => (
                   <li key={label}>
-                    {href!.startsWith("/") && !href!.startsWith("/#") ? (
+                    {/* Pages of this app; "/#…" and files such as /skill.md are plain links. */}
+                    {/^\/[a-z-]+$/.test(href!) ? (
                       <Link className="underline-offset-4 hover:text-plum hover:underline" to={href!}>
                         {label}
                       </Link>

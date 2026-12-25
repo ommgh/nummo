@@ -9,8 +9,8 @@ import type { Overview } from "@/lib/types";
 export function BillingHealth({ o }: { o: Overview }) {
   const issues = [
     o.pastDue > 0 && { text: `${o.pastDue} subscriber${o.pastDue === 1 ? " is" : "s are"} past due`, to: "/dashboard/customers" },
-    o.webhooks.dead > 0 && { text: `${o.webhooks.dead} webhook${o.webhooks.dead === 1 ? "" : "s"} gave up`, to: "/dashboard/webhooks" },
-    o.webhooks.failing > 0 && { text: `${o.webhooks.failing} webhook${o.webhooks.failing === 1 ? " is" : "s are"} retrying`, to: "/dashboard/webhooks" },
+    o.webhooks.dead > 0 && { text: `${o.webhooks.dead} webhook${o.webhooks.dead === 1 ? "" : "s"} gave up`, to: "/dashboard/webhooks?status=dead" },
+    o.webhooks.failing > 0 && { text: `${o.webhooks.failing} webhook${o.webhooks.failing === 1 ? " is" : "s are"} retrying`, to: "/dashboard/webhooks?status=retrying" },
     !o.webhookEndpoint && { text: "No webhook endpoint registered", to: "/dashboard/webhooks" },
   ].filter(Boolean) as { text: string; to: string }[];
 

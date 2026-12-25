@@ -171,6 +171,11 @@ Target for the first version: under 50 ms at the median for one region. If a mer
 
 Events are written to the outbox in the same transaction as the change they describe, then delivered with an HMAC signature and retried with backoff.
 
+- **Retries** go on for about three days (10 seconds, doubling to 6 hours). After that the event is marked dead and can be sent again by hand, under the same id.
+- **Fairness:** each merchant gets its own share of a pass and its own lane, in order. A lane stops at the first request that is not answered, so a dead endpoint delays only its own events.
+- **Replacing the endpoint** carries over the events the old one had not received. Registering a first endpoint does not replay history.
+- **Where they may go:** in production an endpoint must use https and resolve to a public address. That is checked when it is set and again at every delivery, which connects to the address it checked. Redirects are not followed and response bodies are not kept. Outside production private addresses work; self-hosters whose app is on the same network set `NUMMO_WEBHOOK_ALLOW_PRIVATE=1`.
+
 `subscription.activated`, `subscription.renewed`, `subscription.past_due`, `subscription.canceled`, `subscription.resumed`, `subscription.change_scheduled`, `subscription.ended`, `payment.succeeded`, `payment.failed`, `balance.low`, `balance.depleted`, `invoice.finalized`.
 
 ## Security basics

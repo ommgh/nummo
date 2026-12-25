@@ -9,7 +9,7 @@
 
 import { and, asc, eq, isNotNull } from "drizzle-orm";
 import { describePeriod, formatBaseUnits } from "@usenummo/core";
-import { type Db, NummoError, schema, type Scope } from "@usenummo/db";
+import { type Db, isAutopay, NummoError, schema, type Scope } from "@usenummo/db";
 import { type Chain, onchainPlanIdFor } from "@usenummo/solana";
 
 const { planVersions } = schema;
@@ -35,6 +35,7 @@ export async function listPlanVersions(db: Db, scope: Scope, chain: Chain | unde
       status: pv.status,
       paid: pv.ceilingAmount !== null,
       base: formatBaseUnits(pv.baseAmount),
+      autopay: isAutopay(pv),
       onchainTerms:
         pv.ceilingAmount !== null
           ? {
@@ -94,6 +95,7 @@ export async function planMetadata(db: Db, planVersionId: string) {
     plan: pv.planId,
     version: pv.version,
     base: formatBaseUnits(pv.baseAmount),
+    autopay: isAutopay(pv),
     ceiling: formatBaseUnits(pv.ceilingAmount!),
     period: describePeriod(pv.periodHours!),
   };

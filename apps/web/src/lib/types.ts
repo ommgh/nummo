@@ -27,13 +27,17 @@ export type Payment = {
   createdAt: string;
 };
 
-export type WebhookEvent = {
+export type DeliveryState = "pending" | "retrying" | "delivered" | "dead";
+
+export type Delivery = {
   id: string;
   type: string;
   createdAt: string;
-  state: "delivered" | "dead" | "retrying" | "pending";
+  state: DeliveryState;
   attempts: number;
   lastError: string | null;
+  deliveredAt: string | null;
+  nextAttemptAt: string | null;
   payload: unknown;
 };
 
@@ -53,7 +57,11 @@ export type Overview = {
   agentPayments30d: { amount: string; count: number; wallets: number };
   activity: { type: string; createdAt: string; state: string; payload: unknown }[];
   usageDaily: UsageDaily;
+  setup: Setup;
 };
+
+/** What a new organization has done so far, in this environment. */
+export type Setup = { key: boolean; config: boolean; plan: boolean; customer: boolean; payment: boolean; webhook: boolean };
 
 export type UsageDaily = { features: string[]; series: { day: string; values: Record<string, string> }[] };
 
@@ -79,6 +87,35 @@ export type Subscription = {
   replacedBy: string | null;
   scheduledChange: { name: string; effectiveAt: string } | null;
   endedReason: string | null;
+  autopay: boolean;
+  /** `firstCharge` is null when there will be none, because it was cancelled. */
+  trial: { endsAt: string; running: boolean; converted: boolean; firstCharge: string | null } | null;
+  /** `periodsLeft` is 0 when it has run out; null, like `endsAt`, when it lasts forever. */
+  discount: { label: string; periodsLeft: number | null; endsAt: string | null } | null;
+};
+
+export type Autopay = {
+  planId: string;
+  status: string;
+  cap: string;
+  used: string;
+  queued: string;
+  remaining: string;
+  period: string;
+  resetsAt: string;
+  endsAt: string | null;
+  /** `balance` is null when the chain could not be asked. */
+  wallet: { address: string; balance: string | null; coversQueued: boolean | null; coversRemaining: boolean | null };
+};
+
+export type Charge = {
+  id: string;
+  amount: string;
+  description: string;
+  status: "queued" | "processing" | "retrying" | "succeeded" | "failed" | "voided";
+  createdAt: string;
+  failure: { reason: string | null; message: string | null; nextRetryAt: string | null } | null;
+  payment: { signature: string } | null;
 };
 
 export type Balance = { featureId: string; balance: string; granted: string; breakdown: { source: string }[] };
@@ -116,3 +153,53 @@ export type PlanVersion = {
 };
 
 export type ApiKey = { id: string; env: Env; prefix: string; createdAt: string; revokedAt: string | null };
+
+export type BudgetWindow = "hour" | "day" | "week" | "month" | "total";
+
+export type SpendKey = {
+  id: string;
+  customerId: string;
+  name: string | null;
+  prefix: string;
+  features: string[] | null;
+  maxPerRequest: string | null;
+  budget: { amount: string; window: BudgetWindow; spent: string; resetsAt: string | null } | null;
+  allowOverage: boolean;
+  createdAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+};
+
+export type Feature = { id: string; name: string | null; type: "metered" | "credit_system" };
+
+/** An x402 or MPP payment that is not in the ledger yet. */
+export type UnresolvedPayment = {
+  id: string;
+  kind: "topup" | "pay_per_use";
+  protocol: "x402" | "mpp";
+  status: "pending" | "settled";
+  customerId: string | null;
+  wallet: string | null;
+  featureId: string;
+  quantity: string;
+  amount: string;
+  signature: string | null;
+  error: string | null;
+  inProgress: boolean;
+  createdAt: string;
+};
+
+export type AgentReport = {
+  packs: number;
+  packAmount: string;
+  requests: number;
+  requestAmount: string;
+  wallets: number;
+  protocols: { protocol: "x402" | "mpp"; count: number; amount: string }[];
+  topWallets: { wallet: string; customerId: string; packs: number; requests: number; amount: string; lastAt: string }[];
+  sold: { featureId: string; quantity: string }[];
+  spent: { featureId: string; quantity: string; calls: number }[];
+  unresolved: UnresolvedPayment[];
+  forSale: { topUps: string[]; payPerUse: string[] };
+};

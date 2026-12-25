@@ -10,6 +10,7 @@
     "start": "node --env-file-if-exists=../../.env src/main.ts"
   },
   "dependencies": {
+    "@usenummo/agents": "workspace:*",
     "@usenummo/db": "workspace:*",
     "@usenummo/settlement": "workspace:*"
   }

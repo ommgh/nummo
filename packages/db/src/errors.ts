@@ -3,6 +3,7 @@ export type ErrorCode =
   | "unauthorized"
   | "forbidden"
   | "customer_not_found"
+  | "customer_delete_blocked"
   | "feature_not_found"
   | "plan_not_found"
   | "lock_not_found"
@@ -16,6 +17,12 @@ export type ErrorCode =
   | "wallet_not_ready"
   | "activation_rejected"
   | "plan_change_blocked"
+  | "discount_not_available"
+  | "trial_not_available"
+  | "autopay_not_available"
+  | "ceiling_exceeded"
+  | "idempotency_conflict"
+  | "charge_not_voidable"
   | "topup_not_available"
   | "pay_per_use_not_available"
   | "model_not_found"
@@ -24,7 +31,12 @@ export type ErrorCode =
   | "settlement_unavailable"
   | "not_found"
   | "invalid_config"
+  | "invalid_key"
+  | "invalid_sign_in"
+  | "budget_exceeded"
   | "rate_limited"
+  | "claim_not_found"
+  | "already_claimed"
   | "not_implemented"
   | "internal";
 
@@ -33,6 +45,7 @@ const STATUS: Record<ErrorCode, number> = {
   unauthorized: 401,
   forbidden: 403,
   customer_not_found: 404,
+  customer_delete_blocked: 409,
   feature_not_found: 404,
   plan_not_found: 404,
   lock_not_found: 404,
@@ -46,6 +59,12 @@ const STATUS: Record<ErrorCode, number> = {
   wallet_not_ready: 400,
   activation_rejected: 400,
   plan_change_blocked: 409,
+  discount_not_available: 409,
+  trial_not_available: 409,
+  autopay_not_available: 409,
+  ceiling_exceeded: 409,
+  idempotency_conflict: 409,
+  charge_not_voidable: 409,
   topup_not_available: 400,
   pay_per_use_not_available: 400,
   model_not_found: 404,
@@ -54,7 +73,13 @@ const STATUS: Record<ErrorCode, number> = {
   settlement_unavailable: 503,
   not_found: 404,
   invalid_config: 400,
+  invalid_key: 401,
+  invalid_sign_in: 401,
+  // Not 402: agents pay on a 402, and paying does not raise a budget.
+  budget_exceeded: 403,
   rate_limited: 429,
+  claim_not_found: 404,
+  already_claimed: 409,
   not_implemented: 501,
   internal: 500,
 };

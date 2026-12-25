@@ -33,7 +33,7 @@ Fund it with devnet SOL: paste the address it printed into https://faucet.solana
 NUMMO_TEST_PULLER_KEY=./keys/puller.json
 ```
 
-`pnpm nummo wallet balance keys/puller.json` shows what arrived.
+The path is relative to the repository's root. `pnpm nummo wallet balance keys/puller.json` shows what arrived.
 
 ## 3. Fund your browser wallet
 
@@ -102,7 +102,7 @@ pnpm nummo attach alice pro    # prints a checkout link; open it in the browser
 ## Next
 
 - [Billing flows](billing-flows.md): upgrades, downgrades, top-ups, failed payments, webhooks.
-- [Self-hosting and mainnet](deploy.md): Docker, settings, and the checklist before real money.
+- [Self-hosting and mainnet](deploy.md): Docker, settings, and the checklist before real money. Docker runs in production mode, so it needs two more lines in `.env` than this page does.
 - Integrate the SDK in your own backend: `npm install @usenummo/sdk @usenummo/config`, then `check` before an action, `track` after it, `attach` to sell a plan. The demo's `apps/demo/src/server.ts` is about 60 lines of it. Outside this repository the CLI is `npx nummo`.
 
 ## When something goes wrong
@@ -110,6 +110,7 @@ pnpm nummo attach alice pro    # prints a checkout link; open it in the browser
 | Symptom | Cause |
 | --- | --- |
 | `settlement_unavailable` | `NUMMO_TEST_PULLER_KEY` is not set, or the API was started before you set it. |
+| `BETTER_AUTH_SECRET is required in production` | You are running the Docker image, or have `NODE_ENV=production` set. See [Docker](deploy.md#docker). |
 | `plan_not_published` from `attach` | Step 6 was skipped for that plan version. |
 | "This wallet has no USDC account" on checkout | The customer account has not received devnet USDC yet. |
 | A wallet shows a mainnet warning or fails to sign | The wallet is not switched to devnet. |

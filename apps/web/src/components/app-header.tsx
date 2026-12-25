@@ -18,9 +18,9 @@ export function AppHeader({ pathname }: { pathname: string }) {
         "bg-background/85 backdrop-blur-md",
       )}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-3">
         <CustomSidebarTrigger />
-        <Separator className="mr-1 h-4 data-[orientation=vertical]:self-center" orientation="vertical" />
+        <Separator className="h-4 sm:mr-1 data-[orientation=vertical]:self-center" orientation="vertical" />
         <AppBreadcrumbs page={activeItem} />
       </div>
       <div className="flex items-center gap-2 sm:gap-3">

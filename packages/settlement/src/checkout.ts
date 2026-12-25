@@ -19,28 +19,46 @@
  * payment link, so it is long and random.
  */
 
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { describePeriod, formatBaseUnits, formatQty, qty } from "@usenummo/core";
 import {
   activateSubscription,
+  cancellationEnd,
+  type CheckoutTerms,
+  checkoutTerms,
+  clock,
+  type CustomerCtx,
   type Db,
+  describeDiscount,
+  type DiscountTerms,
+  discountAmount,
   emit,
   endSubscription,
+  type Env,
+  findDiscount,
   grantTopUp,
   inCustomerTx,
+  isAutopay,
+  isPaid,
+  LIVE_STATUSES,
   liveSubscriptions,
   newId,
   NummoError,
   quotePlanChange,
+  repriceCheckout,
+  requireTrial,
+  reserveDiscount,
   schema,
   type Scope,
+  settleDiscount,
+  trialCharge,
 } from "@usenummo/db";
-import { ActivationRejected, type Chain, type OnchainSubscription } from "@usenummo/solana";
+import { ActivationRejected, type ActivationInput, type Chain, type OnchainSubscription } from "@usenummo/solana";
 import type { Chains } from "./chains.ts";
 import { describeFailure, outcomeOf, waitForOutcome } from "./confirm.ts";
 import type { SettlementSettings } from "./settings.ts";
 
-const { checkoutSessions, features, invoiceLines, invoices, orgs, payments, planVersions, settlementAttempts, subscriptions } = schema;
+const { checkoutSessions, envSettings, features, invoiceLines, invoices, orgs, payments, plans, planVersions, settlementAttempts, subscriptions } = schema;
 
 type Session = typeof checkoutSessions.$inferSelect;
 type PlanVersion = typeof planVersions.$inferSelect;
@@ -112,6 +130,14 @@ export async function getCheckout(db: Db, chains: Chains, id: string, now = new 
       .where(and(eq(features.orgId, s.orgId), eq(features.env, s.env), eq(features.id, s.featureId)));
     feature = f ?? { id: s.featureId, name: null };
   }
+  const discount = s.discount as DiscountTerms | null;
+  const trial = pv && s.trialHours !== null ? { hours: s.trialHours, firstCharge: formatBaseUnits(trialCharge(pv, s.trialHours, discount).due) } : null;
+  // What the subscription says once there is one; the trial started when the chain says it did.
+  const [started] = trial && s.status === "completed" && s.subscriptionId ? await db.select({ at: subscriptions.trialEndsAt }).from(subscriptions).where(eq(subscriptions.id, s.subscriptionId)) : [];
+  const [codes] = await db
+    .select({ any: sql<boolean>`jsonb_array_length(${envSettings.discounts}) > 0` })
+    .from(envSettings)
+    .where(and(eq(envSettings.orgId, s.orgId), eq(envSettings.env, s.env)));
   return {
     id: s.id,
     kind: s.kind,
@@ -121,6 +147,18 @@ export async function getCheckout(db: Db, chains: Chains, id: string, now = new 
     network: chain.network,
     mint: chain.mint,
     firstCharge: formatBaseUnits(s.amount),
+    /** The plan's own price per period, before any discount. */
+    base: pv ? formatBaseUnits(pv.baseAmount) : null,
+    /** Nothing is charged now: the merchant charges amounts up to the on-chain ceiling as they come up. */
+    autopay: pv ? isAutopay(pv) : false,
+    /**
+     * Nothing is charged now; `firstCharge` is pulled when the trial ends. The
+     * trial starts at signing, so until then `endsAt` is where it would end now.
+     */
+    trial: trial ? { ...trial, endsAt: (started?.at ?? new Date(now.getTime() + trial.hours * 3_600_000)).toISOString() } : null,
+    discount: discount && pv ? { code: discount.code, percentOff: discount.percentOff, periods: discount.periods, amount: formatBaseUnits(discountAmount(discount, pv.baseAmount, 0)), carried: discount.carried ?? false } : null,
+    /** Whether to offer a box for a discount code. */
+    acceptsDiscount: s.kind !== "topup" && s.status === "open" && (pv?.baseAmount ?? 0n) > 0n && (codes?.any ?? false),
     onchain: plan
       ? {
           address: plan.address,
@@ -150,6 +188,77 @@ export async function getCheckout(db: Db, chains: Chains, id: string, now = new 
 
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
+/**
+ * Refuse a second paid plan of the same kind (one main plan, one version of each
+ * add-on). `attach` turns that into a plan change, but two checkouts can be
+ * opened while the customer still has neither plan, and both would charge.
+ */
+async function refuseSecondPlan(ctx: CustomerCtx, s: Session, pv: PlanVersion) {
+  const [plan] = await ctx.tx.select().from(plans).where(and(eq(plans.orgId, pv.orgId), eq(plans.env, pv.env), eq(plans.id, pv.planId)));
+  const conflicts = (other: { planId: string; isAddon: boolean }) => (plan!.isAddon ? other.planId === pv.planId : !other.isAddon);
+
+  if (s.kind === "subscribe") {
+    const live = (await liveSubscriptions(ctx)).find(
+      (l) => l.sub.id !== s.subscriptionId && isPaid(l.pv) && l.sub.subscriptionPda && conflicts({ planId: l.pv.planId, isAddon: l.plan.isAddon }),
+    );
+    if (live) {
+      throw new NummoError("plan_change_blocked", `You already pay for ${live.pv.name ?? live.pv.planId}. Change that plan from your billing page instead of subscribing again.`);
+    }
+  }
+  const submitted = await ctx.tx
+    .select({ planId: planVersions.planId, isAddon: plans.isAddon })
+    .from(checkoutSessions)
+    .innerJoin(planVersions, eq(planVersions.id, checkoutSessions.planVersionId))
+    .innerJoin(plans, and(eq(plans.orgId, planVersions.orgId), eq(plans.env, planVersions.env), eq(plans.id, planVersions.planId)))
+    .where(
+      and(
+        eq(checkoutSessions.orgId, ctx.scope.orgId),
+        eq(checkoutSessions.env, ctx.scope.env),
+        eq(checkoutSessions.customerId, ctx.customerId),
+        eq(checkoutSessions.status, "submitted"),
+        inArray(checkoutSessions.kind, ["subscribe", "change"]),
+        ne(checkoutSessions.id, s.id),
+      ),
+    );
+  if (submitted.some(conflicts)) {
+    throw new NummoError("plan_change_blocked", "Another checkout for this account is being confirmed. Try again in a minute.");
+  }
+}
+
+/**
+ * The program keeps one record per plan and wallet, and an ended one stays at
+ * its address, so a returning customer's old record has to be closed before
+ * they can subscribe again. That happens in the same transaction, under the
+ * same single signature. Refuses with a reason when the program would.
+ */
+async function closeOldRecord(db: Db, chain: Chain, env: Env, existing: OnchainSubscription, now: Date): Promise<NonNullable<ActivationInput["closeExisting"]>> {
+  let reason: "expired" | "abandoned";
+  if (existing.expiresAt && existing.expiresAt <= now) {
+    reason = "expired";
+  } else if (existing.expiresAt) {
+    const ends = `${existing.expiresAt.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    throw new NummoError("wallet_not_ready", `This wallet's cancelled subscription to this plan runs until ${ends}. Subscribe again after that, or use another wallet.`);
+  } else {
+    const authority = await chain.getAuthority(existing.subscriber);
+    const abandoned = !authority || authority.initId !== existing.initId;
+    // Only the wallet that paid an abandoned record's rent may close it.
+    if (!abandoned || existing.payer !== chain.pullerAddress) {
+      throw new NummoError("wallet_not_ready", "This wallet already has a subscription to this plan. Use another wallet.");
+    }
+    reason = "abandoned";
+  }
+  // The new record takes over the old one's address. A subscription of ours that still points there is
+  // over on-chain; end it now, so that it cannot be mistaken for the new one and charged.
+  const old = await db
+    .select()
+    .from(subscriptions)
+    .where(and(eq(subscriptions.env, env), eq(subscriptions.wallet, existing.subscriber), eq(subscriptions.subscriptionPda, existing.address), inArray(subscriptions.status, [...LIVE_STATUSES])));
+  for (const o of old) {
+    await inCustomerTx(db, { orgId: o.orgId, env }, o.customerId, (ctx) => endSubscription(ctx, o.id, reason === "expired" ? (o.replacedBy ? "replaced" : "canceled") : "authority_closed"), { create: false });
+  }
+  return { reason, payer: existing.payer };
+}
+
 /** Build the transaction for the connected wallet. Returns it unsigned, base64. */
 export async function prepareCheckoutTransaction(db: Db, chains: Chains, id: string, wallet: string, now = new Date()) {
   const row = await loadSession(db, id);
@@ -168,16 +277,23 @@ export async function prepareCheckoutTransaction(db: Db, chains: Chains, id: str
     throw new NummoError("checkout_closed", "the on-chain plan for this checkout is missing or no longer active");
   }
 
+  if (s.kind === "change" && wallet !== s.wallet) {
+    throw new NummoError("wrong_wallet", `Sign with the wallet that pays for your current plan: ${s.wallet}`);
+  }
+  await withTerms(db, s, pv, wallet, async (ctx) => {
+    await refuseSecondPlan(ctx, s, pv);
+    await checkTerms(ctx, s, pv, wallet);
+  });
+
   let amount = s.amount;
   let cancel: { plan: string } | undefined;
   let proration = s.proration;
+  let discount = s.discount;
   if (s.kind === "change") {
-    if (wallet !== s.wallet) {
-      throw new NummoError("wrong_wallet", `Sign with the wallet that pays for your current plan: ${s.wallet}`);
-    }
     const quoted = await quoteChange(db, s, pv);
     amount = quoted.amount;
     proration = quoted.proration;
+    discount = quoted.discount;
     cancel = quoted.cancel;
   }
 
@@ -187,22 +303,74 @@ export async function prepareCheckoutTransaction(db: Db, chains: Chains, id: str
     throw new NummoError("wallet_not_ready", `This wallet holds ${formatBaseUnits(balance)} USDC; ${formatBaseUnits(amount)} USDC is due now.`);
   }
   const existing = await chain.getSubscription(await chain.findSubscriptionAddress(plan.address, wallet));
-  if (existing) {
-    // One subscription per plan per wallet (doc 03, fact 10).
-    throw new NummoError("wallet_not_ready", "This wallet already has a subscription to this plan. Use another wallet.");
-  }
+  // One subscription per plan per wallet (doc 03, fact 10).
+  const closeExisting = existing ? await closeOldRecord(db, chain, s.env, existing, now) : undefined;
 
-  const built = await chain.buildActivation({ plan, subscriber: wallet, firstPull: amount, cancel });
-  await db
+  const built = await chain.buildActivation({ plan, subscriber: wallet, firstPull: amount, cancel, closeExisting });
+  const [stored] = await db
     .update(checkoutSessions)
-    .set({ wallet, amount, proration, message: built.message, lastValidBlockHeight: built.lastValidBlockHeight, error: null })
-    .where(and(eq(checkoutSessions.id, id), eq(checkoutSessions.status, "open")));
+    .set({ wallet, amount, proration, discount, message: built.message, lastValidBlockHeight: built.lastValidBlockHeight, error: null })
+    // For the terms read above: a code entered in another tab meanwhile makes this transaction wrong.
+    .where(and(eq(checkoutSessions.id, id), eq(checkoutSessions.status, "open"), s.kind === "change" ? sameTerms(s) : and(sameTerms(s), eq(checkoutSessions.amount, s.amount))))
+    .returning({ id: checkoutSessions.id });
+  if (!stored) {
+    const [cur] = await db.select({ status: checkoutSessions.status }).from(checkoutSessions).where(eq(checkoutSessions.id, id));
+    if (cur?.status === "open") throw new NummoError("activation_rejected", "The price of this checkout just changed. Review it and sign again.");
+    throw new NummoError("checkout_closed", "this checkout was already submitted");
+  }
   return {
     transaction: built.transaction,
     createsAuthority: built.createsAuthority,
     amount: formatBaseUnits(amount),
     lastValidBlockHeight: built.lastValidBlockHeight.toString(),
   };
+}
+
+/** The session still has the discount and trial it was read with. */
+const sameTerms = (s: Session) =>
+  and(
+    sql`${checkoutSessions.discount} is not distinct from ${s.discount === null ? null : JSON.stringify(s.discount)}::jsonb`,
+    sql`${checkoutSessions.trialHours} is not distinct from ${s.trialHours}::int`,
+  );
+
+/** Whether the checkout's code and trial are still this customer's to use. `reserve` takes the code's use, for a transaction about to be sent. */
+async function checkTerms(ctx: CustomerCtx, s: Session, pv: PlanVersion, wallet: string, opts: { reserve?: boolean } = {}) {
+  if (s.trialHours !== null) await requireTrial(ctx, s, wallet, pv.planId, { lock: opts.reserve });
+  const discount = s.discount as DiscountTerms | null;
+  if (!discount) return;
+  if (opts.reserve) await reserveDiscount(ctx, discount, pv, s.subscriptionId!);
+  else if (!discount.carried) await findDiscount(ctx, discount.code, pv, s.subscriptionId);
+}
+
+/**
+ * Run a check of the checkout's terms. If the code or the trial can no longer be
+ * used, take it off the checkout and say so: the page then shows the new price,
+ * and nothing is signed until the customer has seen it.
+ */
+async function withTerms(db: Db, s: Session, pv: PlanVersion, wallet: string, fn: (ctx: CustomerCtx) => Promise<void>) {
+  try {
+    await inCustomerTx(db, scopeOf(s), s.customerId, fn, { create: false });
+  } catch (e) {
+    const lost = e instanceof NummoError && (e.code === "trial_not_available" || e.code === "discount_not_available") ? e : null;
+    if (!lost) throw e;
+    const terms = await inCustomerTx(
+      db,
+      scopeOf(s),
+      s.customerId,
+      async (ctx): Promise<CheckoutTerms | null> => {
+        const [cur] = await ctx.tx.select().from(checkoutSessions).where(eq(checkoutSessions.id, s.id));
+        if (cur!.status !== "open") return null;
+        const kept = { trialHours: cur!.trialHours, discount: cur!.discount as DiscountTerms | null };
+        const next = await checkoutTerms(ctx, cur!, pv, lost.code === "trial_not_available" ? { ...kept, trialHours: null } : { ...kept, discount: null });
+        await repriceCheckout(ctx, cur!, next);
+        return next;
+      },
+      { create: false },
+    );
+    if (!terms) throw lost;
+    const due = `${formatBaseUnits(terms.amount)} USDC is due today`;
+    throw new NummoError(lost.code, `${lost.message} Without it, ${terms.trialHours !== null ? "nothing is due today" : due}. Sign again to go on.`, lost.details);
+  }
 }
 
 /**
@@ -215,16 +383,10 @@ async function quoteChange(db: Db, s: Session, pv: PlanVersion) {
     scopeOf(s),
     s.customerId,
     async (ctx) => {
-      const old = (await liveSubscriptions(ctx)).find((l) => l.sub.id === s.replacesSubscriptionId);
-      if (!old) throw new NummoError("checkout_closed", "the plan this checkout replaces is no longer active");
-      const q = await quotePlanChange(ctx, old, pv);
-      if (q.direction !== "upgrade") throw new NummoError("checkout_closed", "this change now takes effect at the period end; start it again");
-      return {
-        amount: q.dueNow,
-        proration: { credit: q.credit.toString(), dueNow: q.dueNow.toString(), periodStart: q.periodStart.toISOString(), periodEnd: q.periodEnd.toISOString() },
-        // Already cancelled on-chain (from the portal or a wallet): nothing to cancel again.
-        cancel: old.sub.cancelAt ? undefined : { plan: old.pv.onchainPlanPda! },
-      };
+      const terms = await checkoutTerms(ctx, s, pv, { trialHours: null, discount: s.discount as DiscountTerms | null });
+      const old = (await liveSubscriptions(ctx)).find((l) => l.sub.id === s.replacesSubscriptionId)!;
+      // Already cancelled on-chain (from the portal or a wallet): nothing to cancel again.
+      return { ...terms, cancel: old.sub.cancelAt ? undefined : { plan: old.pv.onchainPlanPda! } };
     },
     { create: false },
   );
@@ -240,10 +402,12 @@ async function prepareTopUp(db: Db, chain: Chain, s: Session, wallet: string) {
     throw new NummoError("checkout_closed", "the merchant's wallet cannot receive USDC yet");
   }
   const built = await chain.buildTransfer({ from: wallet, to: s.payTo!, amount: s.amount, reference: s.reference! });
-  await db
+  const [stored] = await db
     .update(checkoutSessions)
     .set({ wallet, message: built.message, lastValidBlockHeight: built.lastValidBlockHeight, error: null })
-    .where(and(eq(checkoutSessions.id, s.id), eq(checkoutSessions.status, "open")));
+    .where(and(eq(checkoutSessions.id, s.id), eq(checkoutSessions.status, "open")))
+    .returning({ id: checkoutSessions.id });
+  if (!stored) throw new NummoError("checkout_closed", "this checkout was already submitted");
   return {
     transaction: built.transaction,
     createsAuthority: false,
@@ -277,19 +441,35 @@ export async function submitCheckout(db: Db, chains: Chains, settings: Settlemen
     throw e;
   }
 
-  // Record before broadcasting. The conditional update makes a double submit lose the race cleanly.
-  const recorded = await db.transaction(async (tx) => {
-    const [u] = await tx
+  // Record before broadcasting. The conditional update makes a double submit lose the race cleanly, and
+  // so does a transaction that was replaced meanwhile: a second tab may have asked for one with another
+  // wallet or price, and the session would then describe a payment nobody is making.
+  const record = async (ctx: CustomerCtx) => {
+    const [u] = await ctx.tx
       .update(checkoutSessions)
       .set({ status: "submitted", signature: prepared.signature, error: null })
-      .where(and(eq(checkoutSessions.id, id), eq(checkoutSessions.status, "open")))
+      .where(and(eq(checkoutSessions.id, id), eq(checkoutSessions.status, "open"), eq(checkoutSessions.message, s.message!)))
       .returning();
-    if (!u) return false;
-    const [{ n }] = (await tx
+    if (!u) {
+      const [cur] = await ctx.tx.select({ status: checkoutSessions.status }).from(checkoutSessions).where(eq(checkoutSessions.id, id));
+      if (cur?.status === "open") throw new NummoError("activation_rejected", "This checkout was opened again somewhere else. Sign again.");
+      throw new NummoError("checkout_closed", "this checkout was already submitted");
+    }
+    // What `prepare` checked may have changed while the wallet was signing.
+    if (row.pv && s.kind !== "topup") {
+      await refuseSecondPlan(ctx, s, row.pv);
+      if (s.kind === "change") {
+        const old = (await liveSubscriptions(ctx)).find((l) => l.sub.id === s.replacesSubscriptionId);
+        if (!old) throw new NummoError("checkout_closed", "the plan this checkout replaces is no longer active");
+        await quotePlanChange(ctx, old, row.pv, s.discount as DiscountTerms | null); // refuses while the old plan has a payment open
+      }
+      await checkTerms(ctx, s, row.pv, s.wallet!, { reserve: true });
+    }
+    const [{ n }] = (await ctx.tx
       .select({ n: sql<number>`count(*)::int` })
       .from(settlementAttempts)
       .where(eq(settlementAttempts.checkoutSessionId, id))) as [{ n: number }];
-    await tx.insert(settlementAttempts).values({
+    await ctx.tx.insert(settlementAttempts).values({
       id: newId("att"),
       ...scopeOf(s),
       subscriptionId: s.subscriptionId,
@@ -298,56 +478,92 @@ export async function submitCheckout(db: Db, chains: Chains, settings: Settlemen
       signature: prepared.signature,
       amount: s.amount,
       lastValidBlockHeight: prepared.lastValidBlockHeight,
+      createdAt: ctx.now,
     });
-    return true;
-  });
-  if (!recorded) throw new NummoError("checkout_closed", "this checkout was already submitted");
+  };
+  if (row.pv) await withTerms(db, s, row.pv, s.wallet, record);
+  else await inCustomerTx(db, scopeOf(s), s.customerId, record, { create: false });
 
   const sent = await chain.send(prepared);
-  if (!sent.ok && sent.definite) {
-    await settleCheckoutAttempt(db, chain, id, { state: "failed", error: sent.error });
-  } else {
-    const outcome = await waitForOutcome(chain, prepared.signature, prepared.lastValidBlockHeight, settings.confirmWaitMs, settings.pollMs);
-    await settleCheckoutAttempt(db, chain, id, outcome);
-  }
+  const outcome =
+    !sent.ok && sent.definite
+      ? { state: "failed" as const, error: sent.error }
+      : await waitForOutcome(chain, prepared.signature, prepared.lastValidBlockHeight, settings.confirmWaitMs, settings.pollMs);
+  await settleCheckoutAttempt(db, chain, id, prepared.signature, outcome);
   return getCheckout(db, chains, id);
 }
 
-/** Worker: finish checkouts whose transaction was still in flight when the request returned. */
-export async function resolveSubmittedCheckouts(db: Db, chains: Chains, now = new Date()) {
-  const rows = await db.select().from(checkoutSessions).where(eq(checkoutSessions.status, "submitted"));
+export type CheckoutReport = { attempted: number; errors: { sessionId: string; error: string }[] };
+
+/**
+ * Worker: finish checkouts whose transaction was still in flight when the
+ * request returned, and expire abandoned ones. One session's trouble (or one
+ * environment's: pass `only`) never holds up the others.
+ */
+export async function resolveSubmittedCheckouts(db: Db, chains: Chains, now = clock.now(), only?: Env): Promise<CheckoutReport> {
+  const report: CheckoutReport = { attempted: 0, errors: [] };
+  const inEnv = only ? eq(checkoutSessions.env, only) : undefined;
+  const rows = await db.select().from(checkoutSessions).where(and(eq(checkoutSessions.status, "submitted"), inEnv));
   for (const s of rows) {
     const chain = chains[s.env];
-    if (!chain || !s.signature || s.lastValidBlockHeight === null) continue;
-    const [att] = await db.select().from(settlementAttempts).where(and(eq(settlementAttempts.signature, s.signature)));
-    if (!att) continue;
-    await settleCheckoutAttempt(db, chain, s.id, await outcomeOf(chain, att.signature, att.lastValidBlockHeight));
+    if (!chain || !s.signature) continue;
+    report.attempted++;
+    try {
+      const [att] = await db.select().from(settlementAttempts).where(eq(settlementAttempts.signature, s.signature));
+      if (!att) continue;
+      await settleCheckoutAttempt(db, chain, s.id, att.signature, await outcomeOf(chain, att.signature, att.lastValidBlockHeight));
+    } catch (e) {
+      report.errors.push({ sessionId: s.id, error: (e as Error).message });
+    }
   }
-  // Expire abandoned checkouts.
   const stale = await db
     .select()
     .from(checkoutSessions)
-    .where(and(eq(checkoutSessions.status, "open"), sql`${checkoutSessions.expiresAt} <= ${now}`));
-  for (const s of stale) await expireIfDue(db, s, now);
+    .where(and(eq(checkoutSessions.status, "open"), inEnv, sql`${checkoutSessions.expiresAt} <= ${now}`));
+  for (const s of stale) {
+    try {
+      await expireIfDue(db, s, now);
+    } catch (e) {
+      report.errors.push({ sessionId: s.id, error: (e as Error).message });
+    }
+  }
+  return report;
 }
 
-/** Apply a known outcome to a submitted checkout. Safe to call twice: only a pending attempt changes. */
-async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, outcome: Awaited<ReturnType<typeof outcomeOf>>) {
+/** How long a confirmed activation waits for its records to show up at our RPC node before we take what it shows. */
+const RECORD_WAIT_MS = 10 * 60_000;
+
+/**
+ * Apply a known outcome to the submission with this signature. Safe to call
+ * twice: only a pending attempt changes, and an outcome that arrives after the
+ * customer signed a new transaction is not applied to that one.
+ */
+async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, signature: string, outcome: Awaited<ReturnType<typeof outcomeOf>>) {
   if (outcome.state === "pending") return;
   const row = await loadSession(db, id);
   const s = row.s;
-  if (s.status !== "submitted" || !s.signature || !s.wallet) return;
+  if (s.status !== "submitted" || s.signature !== signature || !s.wallet) return;
 
   // Read the new on-chain records outside the transaction: the new period start anchors our periods,
   // and the replaced subscription's end time is when it stops being collectable.
   let onchain: OnchainSubscription | null = null;
   let oldOnchain: OnchainSubscription | null = null;
+  let old: Awaited<ReturnType<typeof replacedRow>> = null;
   if (outcome.state === "confirmed" && s.kind !== "topup") {
     onchain = await chain.getSubscription(await chain.findSubscriptionAddress(row.pv!.onchainPlanPda!, s.wallet));
     if (!onchain) return; // not visible yet at this RPC node; try again next tick
     if (s.kind === "change") {
-      const old = await replacedRow(db, s);
+      old = await replacedRow(db, s);
       oldOnchain = old?.sub.subscriptionPda ? await chain.getSubscription(old.sub.subscriptionPda) : null;
+    }
+    // A node that has not caught up can show the wallet's previous record at the same address, or the
+    // replaced plan before its cancellation. Look again next tick.
+    const [att] = await db.select({ createdAt: settlementAttempts.createdAt }).from(settlementAttempts).where(eq(settlementAttempts.signature, signature));
+    const sentAt = att!.createdAt.getTime();
+    if (clock.now().getTime() - sentAt < RECORD_WAIT_MS) {
+      const authority = await chain.getAuthority(s.wallet);
+      if (authority?.initId !== onchain.initId || onchain.currentPeriodStart.getTime() < sentAt - RECORD_WAIT_MS) return;
+      if (oldOnchain && !oldOnchain.expiresAt) return;
     }
   }
 
@@ -359,9 +575,12 @@ async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, outcome: 
       const [att] = await ctx.tx
         .select()
         .from(settlementAttempts)
-        .where(and(eq(settlementAttempts.signature, s.signature!), eq(settlementAttempts.status, "pending")))
+        .where(and(eq(settlementAttempts.signature, signature), eq(settlementAttempts.status, "pending")))
         .for("update");
       if (!att) return;
+      const ours = and(eq(checkoutSessions.id, id), eq(checkoutSessions.signature, signature));
+      const discount = s.discount as DiscountTerms | null;
+      if (s.subscriptionId) await settleDiscount(ctx, discount, s.subscriptionId, outcome.state === "confirmed");
 
       if (outcome.state !== "confirmed") {
         const error =
@@ -378,7 +597,7 @@ async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, outcome: 
         await ctx.tx
           .update(checkoutSessions)
           .set({ status: "open", signature: null, message: null, error })
-          .where(eq(checkoutSessions.id, id));
+          .where(ours);
         return;
       }
 
@@ -389,7 +608,7 @@ async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, outcome: 
       if (s.kind === "topup") {
         periodStart = ctx.now;
         lines.push({ id: newId("il"), invoiceId, kind: "topup", featureId: s.featureId, quantity: s.quantity, amount: s.amount });
-        await grantTopUp(ctx, s.featureId!, s.quantity!);
+        await grantTopUp(ctx, s.featureId!, s.quantity!, invoiceId);
       } else {
         periodStart = onchain!.currentPeriodStart;
         const credit = BigInt((s.proration as { credit?: string } | null)?.credit ?? "0");
@@ -398,21 +617,28 @@ async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, outcome: 
           wallet: s.wallet!,
           subscriptionPda: onchain!.address,
           periodAnchor: periodStart,
+          trialHours: s.trialHours,
           windDown:
             s.kind === "change" && s.replacesSubscriptionId
               ? {
                   subscriptionId: s.replacesSubscriptionId,
                   // The cancel in this transaction set the old record's end; if it was already cancelled, that end stands.
-                  cancelAt: oldOnchain?.expiresAt ?? ctx.now,
+                  // A trial that never charged ends with the trial.
+                  cancelAt: oldOnchain?.expiresAt && old ? cancellationEnd(old.sub, oldOnchain.expiresAt) : ctx.now,
                 }
               : undefined,
         });
-        if (s.kind === "change") {
-          lines.push({ id: newId("il"), invoiceId, kind: "base", amount: row.pv!.baseAmount });
-          if (credit > 0n) lines.push({ id: newId("il"), invoiceId, kind: "proration", amount: -credit });
-        } else if (s.amount > 0n) {
-          lines.push({ id: newId("il"), invoiceId, kind: "base", amount: s.amount });
+        const base = row.pv!.baseAmount;
+        if (s.trialHours !== null || isAutopay(row.pv!)) {
+          // Signed, and nothing charged: no invoice. The first one comes when the trial ends, or with the first charge.
+          await ctx.tx.update(settlementAttempts).set({ status: "confirmed", onchainPeriodStart: periodStart, resolvedAt: ctx.now }).where(eq(settlementAttempts.id, att.id));
+          await ctx.tx.update(checkoutSessions).set({ status: "completed", completedAt: ctx.now }).where(ours);
+          return;
         }
+        if (base > 0n) lines.push({ id: newId("il"), invoiceId, kind: "base", amount: base });
+        const off = discountAmount(discount, base, 0);
+        if (off > 0n) lines.push({ id: newId("il"), invoiceId, kind: "discount", description: describeDiscount(discount!), amount: -off });
+        if (credit > 0n) lines.push({ id: newId("il"), invoiceId, kind: "proration", amount: -credit });
       }
 
       await ctx.tx.insert(invoices).values({
@@ -439,13 +665,14 @@ async function settleCheckoutAttempt(db: Db, chain: Chain, id: string, outcome: 
           amount: s.amount,
           status: outcome.finalized ? "finalized" : "confirmed",
           finalizedAt: outcome.finalized ? ctx.now : null,
+          createdAt: ctx.now,
         });
       }
       await ctx.tx
         .update(settlementAttempts)
         .set({ status: "confirmed", invoiceId, onchainPeriodStart: s.kind === "topup" ? null : periodStart, resolvedAt: ctx.now })
         .where(eq(settlementAttempts.id, att.id));
-      await ctx.tx.update(checkoutSessions).set({ status: "completed", completedAt: ctx.now }).where(eq(checkoutSessions.id, id));
+      await ctx.tx.update(checkoutSessions).set({ status: "completed", completedAt: ctx.now }).where(ours);
       const kind = s.kind === "topup" ? "topup" : "activation";
       await emit(ctx.tx, ctx.scope, "invoice.finalized", {
         invoiceId,

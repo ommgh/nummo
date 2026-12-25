@@ -2,13 +2,18 @@
 # Port 5434 so it does not collide with other local Postgres instances.
 #
 # The API and worker as containers too: `docker compose --profile app up --build`.
-# They read .env; put the puller keypair at ./keys/puller.json (mounted read-only).
+# The image runs in production mode, so .env must set two things that have no default there:
+#   NUMMO_PUBLIC_URL    for the API and the worker; http://localhost:8787 to try it here
+#   BETTER_AUTH_SECRET  for the API; openssl rand -base64 32
+# To settle, it also needs a puller key. ./keys is mounted where the image looks for it, so
+# NUMMO_TEST_PULLER_KEY=./keys/puller.json means the same file here and outside Docker.
 name: nummo
 
 services:
   postgres:
     image: postgres:18-alpine
     container_name: nummo_postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: nummo
       POSTGRES_PASSWORD: nummo
@@ -22,17 +27,28 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # Either of these may start first: both apply migrations, one at a time.
   api:
     profiles: [app]
     build: .
+    restart: unless-stopped
     env_file: [{ path: .env, required: false }]
     environment:
       DATABASE_URL: postgres://nummo:nummo@postgres:5432/nummo
-      NUMMO_TEST_PULLER_KEY: ${NUMMO_TEST_PULLER_KEY:-/keys/puller.json}
+      PORT: "8787"
     volumes:
-      - ./keys:/keys:ro
+      - ./keys:/app/keys:ro
     ports:
-      - "8787:8787"
+      - "${PORT:-8787}:8787"
+    # Longer than NUMMO_SHUTDOWN_TIMEOUT, so requests in progress can finish.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8787/health/deep').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 2s
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -40,16 +56,16 @@ services:
     profiles: [app]
     build: .
     command: ["node", "apps/worker/src/main.ts"]
+    restart: unless-stopped
     env_file: [{ path: .env, required: false }]
     environment:
       DATABASE_URL: postgres://nummo:nummo@postgres:5432/nummo
-      NUMMO_TEST_PULLER_KEY: ${NUMMO_TEST_PULLER_KEY:-/keys/puller.json}
-      # The API applies migrations on start; the worker waits for it.
-      MIGRATE_ON_START: "0"
     volumes:
-      - ./keys:/keys:ro
+      - ./keys:/app/keys:ro
+    # A settlement pass may be waiting for a transaction to confirm.
+    stop_grace_period: 40s
     depends_on:
-      api: { condition: service_started }
+      postgres: { condition: service_healthy }
 
 volumes:
   nummo_pg:

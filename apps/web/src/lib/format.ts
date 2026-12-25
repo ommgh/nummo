@@ -62,15 +62,30 @@ const KIND_LABEL: Record<string, string> = {
   overage: "Overage",
   topup: "Top-up",
   pay_per_use: "Pay per use",
+  charge: "Autopay charge",
 };
 
 /** "Renewal", or "Pay per use · x402" for a request paid on the spot. */
 export function paymentKind(kind: string, protocol?: string | null) {
   const label = KIND_LABEL[kind] ?? kind;
-  return protocol ? `${label} · ${protocol === "mpp" ? "MPP" : protocol}` : label;
+  return protocol ? `${label} · ${protocolLabel(protocol)}` : label;
+}
+
+export function protocolLabel(protocol: string) {
+  return protocol === "mpp" ? "MPP" : protocol;
+}
+
+/** "3 packs", "1 call". */
+export function count(n: number, one: string, many = `${one}s`) {
+  return `${n.toLocaleString(LOCALE)} ${n === 1 ? one : many}`;
 }
 
 /** Customers created for a wallet that paid per request, without an account (M4). */
 export function isWalletCustomer(id: string) {
   return id.startsWith("wallet:");
+}
+
+/** A customer id for a narrow column: a wallet's address is shortened, the merchant's own ids are not. */
+export function customerLabel(id: string) {
+  return isWalletCustomer(id) ? `wallet:${short(id.slice(7), 5, 4)}` : id;
 }

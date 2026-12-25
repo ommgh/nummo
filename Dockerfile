@@ -1,4 +1,5 @@
-# The API (default) and the settlement worker, from one image.
+# The API (default) and the settlement worker, from one image. It runs in production
+# mode, so .env must set NUMMO_PUBLIC_URL and, for the API, BETTER_AUTH_SECRET. docs/guide/deploy.md has the full commands.
 #   docker build -t nummo .
 #   docker run --env-file .env -p 8787:8787 nummo                       # API, website, dashboard, checkout, portal
 #   docker run --env-file .env nummo node apps/worker/src/main.ts        # worker

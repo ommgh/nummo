@@ -83,6 +83,17 @@ Steps:
 
 Because the puller pays the fee, the customer needs USDC and no SOL.
 
+**A returning customer.** The program keeps one record per plan and wallet, and an ended record stays at its address, where `subscribe` refuses it (error 517). So the old record is closed first, in the same transaction and under the same single signature; its rent goes back to the puller that paid it. What the program allows:
+
+| The old record | Who can close it | What we do |
+| --- | --- | --- |
+| Cancelled, and its last period is over | The subscriber (`revokeDelegation`) | Close it, then subscribe |
+| Its Subscription Authority was closed or re-created | The wallet that paid its rent (`revokeAbandonedSubscription`) | The puller closes it, then subscribe |
+| Cancelled, last period still running | Nobody (error 510) | Refuse, and say when it ends |
+| Still live | Nobody | Refuse; another wallet works |
+
+The last row includes a subscription we ended for non-payment while its record stayed open: that wallet has to cancel the record and let it run out first. These rules were read in the program's source (commit 57290f4) and are enforced by `FakeChain`; the combined transaction has not been run on devnet yet.
+
 **Spike S2 (2026-11-17): confirmed on devnet.** The bundle fits in one transaction with the puller as fee payer and rent payer; it costs the puller 0.00263636 SOL per new wallet. Milestone M2 repeated it for three wallets through the real checkout endpoints (20,653 to 35,653 compute units).
 
 ## Collecting each period
@@ -108,18 +119,25 @@ Collect accrued overage shortly before the period ends. A pull that lands after 
 
 - Each attempt records its signature and the transaction's `lastValidBlockHeight`.
 - Never send a second transaction for the same invoice until the first has either confirmed or its blockhash has expired. Otherwise both can land and the customer is charged twice.
+- An RPC endpoint is many nodes, and one that is ahead can give the height while one that is behind gives the status. So expiry is judged by the *finalized* block height, 32 blocks past `lastValidBlockHeight`.
+- "Already processed" is not a failure: the cluster has that very transaction, and its status decides.
 - Treat `confirmed` as paid for entitlement purposes and re-check at `finalized`.
+- Resolve every recorded attempt, also when its subscription has ended meanwhile: the money may still arrive.
 - Set a compute unit limit and a priority fee on every transaction.
 
 ## When a pull fails
 
 | Cause | How we detect it | What we do |
 | --- | --- | --- |
-| Not enough USDC | Transfer error | `past_due`, retry on a schedule |
+| Not enough USDC, or no USDC account any more | Transfer error 1, or the token account is gone | `past_due`, retry on a schedule |
+| Token account frozen | Transfer error 17 | `past_due`, notify, no automatic retry |
 | Subscription cancelled | Subscriber record has an expiry | `canceling`, then `ended` at the expiry |
-| Authority closed or delegation revoked | Account missing | `ended` at once |
-| Token account frozen or closed | Transfer error | `past_due`, notify, no automatic retry |
+| Authority closed or record revoked | Account missing in repeated reads | `ended` once the reconciler has read it as missing at least 3 times over at least 5 minutes |
+| Our side: puller out of SOL, blockhash, RPC trouble | Error code | The invoice stays open; retry on the next pass, then after 15 seconds doubling to 5 minutes. The operator is alerted after 3 failures |
+| Anything we do not recognise, or the puller is not allowed on the plan | Everything else | The invoice stays open; retry after 1 minute doubling to an hour. The operator is alerted at once |
 | Plan sunset by the merchant | Plan status | Stop renewing, prompt the customer to move to the current version |
+
+Only the first two rows count against the customer. A failure we cannot place is never treated as theirs.
 
 Retry schedule for `past_due`: after 1 hour, 6 hours, 24 hours and 72 hours. Entitlements stay on during this grace period and overage is blocked. After the last retry the subscription moves to `ended` and the customer falls back to the free plan. Every transition emits a webhook; sending email to the customer is the merchant's job.
 
@@ -129,7 +147,8 @@ Remember fact 7: a period that passes unpaid cannot be collected later. The grac
 
 Customers can act on-chain without going through us: cancel from another interface, close their authority, or move their funds. The reconciler keeps our records true.
 
-- **Before every pull:** read the subscriber record and the plan.
+- **Before every pull:** read the subscriber record and the plan. If the record cannot be found, do not pull, and leave the verdict to the reconciler.
+- **A missing account is weak evidence.** A lagging or misconfigured RPC node answers "no such account" for one that exists. One read ends nothing; a good read starts the count again. If more records vanish in one pass than 2 or a tenth of those checked (`NUMMO_MASS_MISSING_LIMIT` overrides it), the pass ends nobody and the operator is alerted.
 - **On a schedule (every few minutes):** read the subscriber records of all active subscriptions and compare status, period start and amount pulled with ours.
 - **Events:** the program emits `SubscriptionCreatedEvent`, `SubscriptionCancelledEvent`, `SubscriptionResumedEvent`, `SubscriptionTransferEvent` and `PlanUpdatedEvent` through self-CPI. Subscribing to these through an RPC provider's webhooks gives near real-time updates. This is an optimisation; polling is the source of truth for the first version.
 - **Drift report:** a command that lists every difference between our records and the chain, like Autumn's `verify` endpoint does for Stripe.
@@ -142,15 +161,16 @@ Code: `packages/solana` (chain access) and `packages/settlement` (everything tha
 
 | Topic | What the code does |
 | --- | --- |
-| Checkout | `attach` on a paid plan creates a `pending` subscription and a checkout session, and returns `/checkout/:id`. The page reads price, period and ceiling from the on-chain plan, connects a wallet through the Wallet Standard, and asks the server to build the transaction for that wallet. The server refuses up front if the wallet has no USDC account, too little USDC, or already has a subscription to the plan. The signed transaction must carry exactly the message bytes we built; then the puller co-signs and it is broadcast. |
+| Checkout | `attach` on a paid plan creates a `pending` subscription and a checkout session, and returns `/checkout/:id`. The page reads price, period and ceiling from the on-chain plan, connects a wallet through the Wallet Standard, and asks the server to build the transaction for that wallet. The server refuses up front if the wallet has no USDC account, too little USDC, or has a record for the plan that cannot be closed yet, and if the customer already pays for another main plan or has a checkout confirming (`plan_change_blocked`). Both are checked again when the signed transaction comes back. The signed transaction must carry exactly the message bytes we built; then the puller co-signs and it is broadcast. If another tab asked for a new transaction meanwhile, the older one is refused, and an outcome only ever applies to the signature it belongs to. |
 | Recording before sending | Every money-moving transaction is a row in `settlement_attempts` with its signature and `last_valid_block_height`, written before it is broadcast. A partial unique index refuses a second `pending` attempt for one invoice. |
-| Deciding an outcome | Confirmed or finalized: paid. Failed: classified (below). Unknown: still pending until the block height passes `last_valid_block_height`, then `expired`, and only then may a new transaction be signed. |
-| Renewal | Once a period boundary is 60 seconds old (`NUMMO_BOUNDARY_MARGIN`), a renewal invoice is written: the base fee, plus overage that was never invoiced. Unpaid overage lines from the last period move onto it; an unpaid base fee does not (fact 7). |
-| Overage | Accrued overage is invoiced once it reaches 5 USDC (`NUMMO_SETTLEMENT_THRESHOLD`), or whenever there is any and the period is within its close window (a tenth of the period, at most one hour). |
-| Ceiling | Before each pull, the on-chain record says what the period still allows. A larger invoice is cut to that, the rest is written off with a negative line, and overage is blocked until the period ends. |
-| Failures | SPL Token error 1 is `insufficient_funds`, 17 is `account_frozen`; program errors 508 (cancelled), 501 and 516 (plan ended) and 136 (stale authority) end the subscription; fee-payer and blockhash problems are `transient` and retried without touching the customer. Retries follow `NUMMO_RETRY_SCHEDULE` (default `1h,6h,24h,72h`, offsets from the first failure). A frozen account is not retried and ends when the grace period does. |
-| Reconciler | Every two minutes, and before every pull, each live paid subscription's record and its wallet's Subscription Authority are read. A cancellation sets `cancel_at` and moves the subscription to `canceling`; a resume clears it; a missing record or an authority that was closed or re-created ends it. |
-| Finality | `confirmed` counts as paid. Payments are re-checked until `finalized`; one whose transaction disappears is reverted and its invoice reopened. |
+| Deciding an outcome | Confirmed or finalized: paid. Failed: classified (below). Unknown: still pending until the finalized block height is 32 past `last_valid_block_height`, then `expired`, and only then may a new transaction be signed. |
+| Renewal | Once a period boundary is 60 seconds old (`NUMMO_BOUNDARY_MARGIN`), a renewal invoice is written: the base fee, plus overage that was never invoiced. Unpaid overage lines from the last period move onto it; an unpaid base fee does not (fact 7). A plan that a change has replaced never renews, and while a signed change is confirming the renewal waits for it. |
+| Overage | Accrued overage is invoiced once it reaches 5 USDC (`NUMMO_SETTLEMENT_THRESHOLD`), or whenever there is any and the period is within its close window (a tenth of the period, at most one hour). A subscription that is about to end (cancelled, or a scheduled downgrade) takes no new overage in its last 60 seconds, so that what it owes can still be collected. |
+| Ceiling | Before each pull, the on-chain record says what the period still allows. A larger invoice is cut to that, the rest is written off with a negative line, and overage is blocked until the period ends. Only overage is ever written off: if a base fee does not fit, the invoice is held and the operator is alerted. The time is read when each decision is made, never once for a whole pass. |
+| Failures | SPL Token error 1 is `insufficient_funds`, 17 is `account_frozen`; program errors 508 (cancelled), 501 and 516 (plan ended) and 136 (stale authority) end the subscription; fee-payer, blockhash and RPC problems are `transient` and everything else is `unknown`; neither touches the customer (`pull_failures`, `pull_retry_at`). Errors are read by code, not by message, because kit shortens its messages when `NODE_ENV=production`. Retries follow `NUMMO_RETRY_SCHEDULE` (default `1h,6h,24h,72h`, offsets from the first failure). A frozen account is not retried and ends when the grace period does. |
+| Reconciler | Every two minutes each live paid subscription's record and its wallet's Subscription Authority are read, 100 at a time, and singly before every pull. A cancellation sets `cancel_at` and moves the subscription to `canceling`; a resume clears it; a missing record or an authority that was closed or re-created ends it after repeated reads (above). |
+| Finality | `confirmed` counts as paid. Payments are re-checked until `finalized`. If the cluster has no record of one, we ask 5 times over 15 minutes and then compare what we recorded for that period with `amountPulledInPeriod`. Only if the chain counted less is the payment reversed: its invoice reopens if a live subscription can still be charged for it (otherwise it is uncollectible), unused top-up credits are taken back, `payment.failed` is sent with reason `reversed`, and the operator is alerted. If the counter has moved on, the payment stands and the operator is asked to look. A plain transfer has no counter, so there the repeated checks decide. |
+| Worker loops | Settlement and reconciliation run as separate loops with separate advisory locks for `test` and `live`, 8 customers at once (`NUMMO_SETTLE_CONCURRENCY`), one customer's subscriptions in sequence. One bad subscription or checkout is reported and skipped. A pass where more than half of what it tried failed counts as failed: three in a row raise an alert, and the heartbeat, which follows the live loop when there is one, stops. An RPC request is given up after 15 seconds. |
 | `verify` | Read-only. Compares each published plan (amount, period, mint, puller listed, end time) and each live subscription (record exists, authority valid, wallet, terms, cancellation, period anchor, and the amount we recorded for the chain's current period against `amountPulledInPeriod`). |
 
 Known gaps: rent sponsorship has no quota yet, so a plan with a zero base fee lets anyone with a checkout link make the puller pay rent for new records (the SDK README warns about this); and the checkout page has been driven in a browser with a test wallet but not yet signed by a real wallet extension (M3's portal found Backpack through the Wallet Standard, but nothing was signed with it). Some wallets add instructions to transactions they sign; the server refuses any change, so that needs checking per wallet.
@@ -248,4 +268,4 @@ USDC first. Other stablecoins (USDG, PYUSD, USDT) are a config change at the pro
 - A returning wallet must pass its real authority id, or `subscribe` fails with `StaleSubscriptionAuthority`.
 - Plan updates carry the plan state seen at signing and fail with `StalePlanApproval` if it changed. Fetch, then update.
 - Fixed and recurring delegations have a hard expiry with no grace period.
-- One subscription per plan per wallet. A customer who needs two needs two wallets or two plans.
+- One subscription per plan per wallet. A customer who needs two needs two wallets or two plans. An ended one must be closed before the wallet can subscribe to that plan again.

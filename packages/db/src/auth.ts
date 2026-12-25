@@ -5,22 +5,31 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, isNull } from "drizzle-orm";
-import type { Db, Env, Scope } from "./client.ts";
+import type { Db, DbOrTx, Env, Scope } from "./client.ts";
+import { NummoError } from "./errors.ts";
 import { newId } from "./ids.ts";
+import { isUnclaimed } from "./provision.ts";
 import { apiKeys, authMembers, authOrganizations, authUsers, orgs } from "./schema.ts";
 
 export function hashKey(key: string): string {
   return createHash("sha256").update(key).digest("hex");
 }
 
-export async function createOrg(db: Db, name: string): Promise<string> {
+export async function createOrg(db: DbOrTx, name: string): Promise<string> {
   const id = newId("org");
   await db.insert(orgs).values({ id, name });
   return id;
 }
 
-/** Create a secret key. The plain key is returned once and never stored. */
-export async function createApiKey(db: Db, orgId: string, env: Env): Promise<{ id: string; key: string }> {
+/**
+ * Create a secret key. The plain key is returned once and never stored. Every
+ * key is made here, so this is where an organization an agent made without an
+ * account is refused a live key until a person owns it.
+ */
+export async function createApiKey(db: DbOrTx, orgId: string, env: Env): Promise<{ id: string; key: string }> {
+  if (env === "live" && (await isUnclaimed(db, orgId))) {
+    throw new NummoError("forbidden", "this organization has no owner yet: claim it before creating live keys");
+  }
   const key = `nummo_sk_${env}_${randomBytes(24).toString("base64url")}`;
   const id = newId("key");
   await db.insert(apiKeys).values({ id, orgId, env, keyHash: hashKey(key), prefix: key.slice(0, 18) });
@@ -75,7 +84,7 @@ export async function ensureOrg(db: Db, id: string, name: string) {
 // ------------------------------------------------------------------ dashboard accounts (Better Auth tables)
 
 /** A user's role in an organization, or null when they are not a member. */
-export async function memberRole(db: Db, userId: string, organizationId: string): Promise<string | null> {
+export async function memberRole(db: DbOrTx, userId: string, organizationId: string): Promise<string | null> {
   const [m] = await db
     .select({ role: authMembers.role })
     .from(authMembers)
@@ -107,7 +116,7 @@ export async function renameOrg(db: Db, id: string, name: string) {
  * Give an existing nummo org (one made by bootstrap) a dashboard organization
  * and make a signed-up user its owner. Idempotent.
  */
-export async function addOrgOwner(db: Db, orgId: string, email: string): Promise<{ userId: string } | null> {
+export async function addOrgOwner(db: DbOrTx, orgId: string, email: string): Promise<{ userId: string } | null> {
   const [org] = await db.select().from(orgs).where(eq(orgs.id, orgId));
   if (!org) throw new Error(`no org ${orgId}`);
   const [user] = await db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.email, email.toLowerCase()));

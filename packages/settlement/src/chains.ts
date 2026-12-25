@@ -4,6 +4,9 @@
  * database (doc 02, security basics).
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Env } from "@usenummo/db";
 import { type Chain, loadKeypair, SolanaChain, USDC_MINT } from "@usenummo/solana";
 
@@ -12,9 +15,27 @@ export type Chains = Partial<Record<Env, Chain>>;
 const NETWORK = { test: "devnet", live: "mainnet" } as const;
 const DEFAULT_RPC = { test: "https://api.devnet.solana.com", live: "https://api.mainnet-beta.solana.com" } as const;
 
+/** The repository root (the nearest folder up with pnpm-workspace.yaml), or the working directory outside a checkout. */
+function repositoryRoot(): string {
+  for (let dir = dirname(fileURLToPath(import.meta.url)); ; dir = dirname(dir)) {
+    if (existsSync(resolve(dir, "pnpm-workspace.yaml"))) return dir;
+    if (dirname(dir) === dir) return process.cwd();
+  }
+}
+
+/**
+ * The bytes of a keypair setting: a JSON byte array, or the path of a file
+ * holding one. A relative path is taken from the repository root, not the
+ * working directory, so one .env works for every app (each runs in its own folder).
+ */
+export function keyBytes(key: string): Uint8Array {
+  const raw = key.trim().startsWith("[") ? key : readFileSync(isAbsolute(key.trim()) ? key.trim() : resolve(repositoryRoot(), key.trim()), "utf8");
+  return Uint8Array.from(JSON.parse(raw) as number[]);
+}
+
 /**
  * Reads, per environment E in TEST and LIVE:
- *   NUMMO_E_PULLER_KEY     path to a keypair file, or the JSON byte array itself (required to enable E)
+ *   NUMMO_E_PULLER_KEY     path to a keypair file (relative to the repository root), or the JSON byte array itself (required to enable E)
  *   NUMMO_E_RPC_URL        RPC endpoint (defaults to the public cluster)
  *   NUMMO_E_MINT           token mint (defaults to USDC on that cluster)
  *   NUMMO_E_PRIORITY_FEE   micro-lamports per compute unit; falls back to NUMMO_PRIORITY_FEE,
@@ -40,7 +61,7 @@ export async function chainsFromEnv(env: NodeJS.ProcessEnv = process.env, warn: 
       if (rpcUrl === DEFAULT_RPC.live) warn("live: using the public mainnet RPC, which rate-limits; set NUMMO_LIVE_RPC_URL to a provider's endpoint");
       if (BigInt(fee) === 0n) warn("live: no priority fee; pulls may land slowly when the network is busy (NUMMO_LIVE_PRIORITY_FEE)");
     }
-    chains[e] = new SolanaChain({ network, rpcUrl, puller: await loadKeypair(key), mint, priorityFeeMicroLamports: BigInt(fee) });
+    chains[e] = new SolanaChain({ network, rpcUrl, puller: await loadKeypair(JSON.stringify([...keyBytes(key)])), mint, priorityFeeMicroLamports: BigInt(fee) });
   }
   return chains;
 }

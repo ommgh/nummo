@@ -11,6 +11,6 @@ export default defineConfig({
   resolve: { alias: { "@": path.resolve(import.meta.dirname, "src") } },
   server: {
     port: 5173,
-    proxy: { "/dashboard/api": api, "/api/auth": api, "/checkout": api, "/portal": api, "/v1": api, "/p": api },
+    proxy: { "/dashboard/api": api, "/agent": api, "/api/auth": api, "/checkout": api, "/portal": api, "/v1": api, "/p": api, "/skill.md": api, "/auth.md": api, "/llms.txt": api, "/openapi.json": api, "/mcp": api },
   },
 });

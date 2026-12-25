@@ -10,32 +10,103 @@
 
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { formatBaseUnits, HOUR_MS } from "@usenummo/core";
-import { type Db, type Env, schema, type Scope } from "@usenummo/db";
-import type { Chain } from "@usenummo/solana";
+import { cancellationEnd, type Db, type Env, schema, type Scope } from "@usenummo/db";
+import type { Chain, OnchainAuthority, OnchainSubscription } from "@usenummo/solana";
 import type { Chains } from "./chains.ts";
-import { applyOnchainState, settleableSubscriptions } from "./settle.ts";
+import { DEFAULT_CONCURRENCY, eachLimit } from "./concurrency.ts";
+import type { SettlementSettings } from "./settings.ts";
+import { applyOnchainState, goneReason, settleableSubscriptions } from "./settle.ts";
 
 const { planVersions, settlementAttempts, subscriptions } = schema;
 
-export type ReconcileReport = { checked: number; changed: number; errors: { subscriptionId: string; error: string }[] };
+export type ReconcileReport = {
+  checked: number;
+  changed: number;
+  errors: { subscriptionId: string; error: string }[];
+  /** Subscriptions whose on-chain record (or its authority) reads as gone, waiting for more reads to agree. */
+  missing: number;
+  /** Environments where so many vanished in one pass that the RPC endpoint is the likelier cause. Nothing was ended there. */
+  vanished: { env: Env; missing: number; checked: number }[];
+};
 
-export async function reconcileAll(db: Db, chains: Chains): Promise<ReconcileReport> {
-  const report: ReconcileReport = { checked: 0, changed: 0, errors: [] };
+export const emptyReconcileReport = (): ReconcileReport => ({ checked: 0, changed: 0, errors: [], missing: 0, vanished: [] });
+
+/** Reconcile every environment that has a chain. A failure in one does not stop the other. */
+export async function reconcileAll(db: Db, chains: Chains, settings: Pick<SettlementSettings, "concurrency" | "massMissingLimit"> = {}): Promise<ReconcileReport> {
+  const report = emptyReconcileReport();
   for (const env of ["test", "live"] as const) {
     const chain = chains[env];
     if (!chain) continue;
-    for (const { sub } of await settleableSubscriptions(db, env)) {
-      report.checked++;
-      try {
-        const onchain = await chain.getSubscription(sub.subscriptionPda!);
-        const authority = onchain ? await chain.getAuthority(sub.wallet!) : null;
-        const after = await applyOnchainState(db, sub, onchain, authority);
-        if (!after || after.status !== sub.status || after.cancelAt?.getTime() !== sub.cancelAt?.getTime()) report.changed++;
-      } catch (e) {
-        report.errors.push({ subscriptionId: sub.id, error: (e as Error).message });
-      }
+    try {
+      const r = await reconcileEnv(db, chain, env, settings);
+      report.checked += r.checked;
+      report.changed += r.changed;
+      report.missing += r.missing;
+      report.errors.push(...r.errors);
+      report.vanished.push(...r.vanished);
+    } catch (e) {
+      report.errors.push({ subscriptionId: `(${env})`, error: (e as Error).message });
     }
   }
+  return report;
+}
+
+/** Accounts per read: what `getMultipleAccounts` takes, and few enough that what was read is still fresh when applied. */
+const BATCH = 100;
+
+export async function reconcileEnv(
+  db: Db,
+  chain: Chain,
+  env: Env,
+  settings: Pick<SettlementSettings, "concurrency" | "massMissingLimit"> = {},
+): Promise<ReconcileReport> {
+  const report = emptyReconcileReport();
+  const limit = settings.concurrency ?? DEFAULT_CONCURRENCY;
+  const subs = (await settleableSubscriptions(db, env)).map((r) => r.sub);
+  const missing: typeof subs = [];
+  report.checked = subs.length;
+
+  const apply = async (sub: (typeof subs)[number], onchain: OnchainSubscription | null, authority: OnchainAuthority | null, countMissing: boolean) => {
+    try {
+      const after = await applyOnchainState(db, sub, onchain, authority, { countMissing });
+      if (!after || after.status !== sub.status || after.cancelAt?.getTime() !== sub.cancelAt?.getTime()) report.changed++;
+    } catch (e) {
+      report.errors.push({ subscriptionId: sub.id, error: (e as Error).message });
+    }
+  };
+
+  for (let i = 0; i < subs.length; i += BATCH) {
+    const batch = subs.slice(i, i + BATCH);
+    let records: (OnchainSubscription | null)[];
+    let authorities: (OnchainAuthority | null)[];
+    try {
+      records = await chain.getSubscriptions(batch.map((s) => s.subscriptionPda!));
+      authorities = await chain.getAuthorities(batch.map((s) => s.wallet!));
+    } catch (e) {
+      for (const s of batch) report.errors.push({ subscriptionId: s.id, error: (e as Error).message });
+      continue;
+    }
+    await eachLimit([...batch.keys()], limit, async (k) => {
+      if (goneReason(records[k]!, authorities[k]!)) missing.push(batch[k]!);
+      else await apply(batch[k]!, records[k]!, authorities[k]!, false);
+    });
+  }
+
+  // One customer closing their record is ordinary. Many at once is an RPC endpoint on the wrong
+  // cluster or badly behind: end nobody, and let the operator look.
+  report.missing = missing.length;
+  if (missing.length > (settings.massMissingLimit ?? Math.max(2, Math.floor(subs.length / 10)))) {
+    report.vanished.push({ env, missing: missing.length, checked: subs.length });
+    return report;
+  }
+  await eachLimit(missing, limit, async (sub) => {
+    try {
+      const onchain = await chain.getSubscription(sub.subscriptionPda!);
+      await apply(sub, onchain, await chain.getAuthority(sub.wallet!), true);
+    } catch (e) {
+      report.errors.push({ subscriptionId: sub.id, error: (e as Error).message });
+    }
+  });
   return report;
 }
 
@@ -114,13 +185,14 @@ export async function verify(db: Db, chain: Chain, scope: Scope, now = new Date(
     if (s.amount !== pv.ceilingAmount || s.periodHours !== pv.periodHours) add("drift", "terms", subject, "the signed terms differ from the plan version");
 
     const ourCancel = sub.cancelAt?.getTime() ?? null;
-    const theirCancel = s.expiresAt?.getTime() ?? null;
+    // A cancelled trial ends here before its on-chain period does.
+    const theirCancel = s.expiresAt ? cancellationEnd(sub, s.expiresAt).getTime() : null;
     if (ourCancel !== theirCancel) {
       add(
         "drift",
         "cancellation",
         subject,
-        `cancellation is ${sub.cancelAt?.toISOString() ?? "none"} here, ${s.expiresAt?.toISOString() ?? "none"} on-chain`,
+        `cancellation is ${sub.cancelAt?.toISOString() ?? "none"} here, ${theirCancel === null ? "none" : new Date(theirCancel).toISOString()} on-chain`,
       );
     }
 
@@ -171,7 +243,9 @@ export async function verify(db: Db, chain: Chain, scope: Scope, now = new Date(
         sql`${subscriptions.endedAt} > ${new Date(now.getTime() - 30 * 24 * HOUR_MS)}`,
       ),
     );
+  const live = new Set(subs.map(({ sub }) => sub.subscriptionPda));
   for (const sub of ended) {
+    if (live.has(sub.subscriptionPda)) continue; // the wallet subscribed again; this record is the new subscription's
     const s = await chain.getSubscription(sub.subscriptionPda!);
     if (s && (s.expiresAt === null || s.expiresAt > now)) {
       add("notice", "onchain_still_open", `subscription ${sub.id} (customer ${sub.customerId})`, `ended here (${sub.endedReason}); the on-chain record is still open and will not be pulled`);

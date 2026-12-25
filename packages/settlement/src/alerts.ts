@@ -6,8 +6,13 @@
  *   The puller pays every network fee and the rent of new subscriber records,
  *   so an empty puller quietly stops renewals, overage, checkouts and agent
  *   payments.
- * - A worker loop (settle, reconcile, dispatch) fails three times in a row:
- *   the database or the RPC endpoint is down, or a bug.
+ * - A worker loop (settle and reconcile per environment, dispatch) fails three
+ *   times in a row: the database or the RPC endpoint is down, or a bug. A pass
+ *   that failed for most of the subscriptions it tried counts as failed.
+ * - Money is due and pulls fail for a reason that is not the customer's.
+ * - Many on-chain records vanish at once, which means a wrong or lagging RPC
+ *   endpoint. The worker ends no subscription until it is resolved.
+ * - A payment we reported turns out not to have happened, or cannot be checked.
  *
  * NUMMO_ALERT_WEBHOOK_URL says where alerts go: a Discord or Slack incoming
  * webhook, an ntfy.sh topic (phone push), or any URL that takes JSON.
@@ -18,7 +23,10 @@
  * the pings stop because the worker crashed or hangs, that service alerts you.
  */
 
+import type { Env } from "@usenummo/db";
 import type { Chains } from "./chains.ts";
+import type { ReconcileReport } from "./reconcile.ts";
+import type { TickReport } from "./settle.ts";
 
 export type Alert = { key: string; title: string; detail: string; severity: "warning" | "critical" | "resolved" };
 export type AlertSink = (alert: Alert) => Promise<void>;
@@ -65,6 +73,9 @@ export function webhookSink(url: string, fetchImpl: typeof fetch = fetch): Alert
     if (!res.ok) throw new Error(`alert webhook answered ${res.status}`);
   };
 }
+
+/** The first few of a list, for an alert's text. */
+const list = (items: string[]) => items.slice(0, 5).join("; ").slice(0, 800) + (items.length > 5 ? `; and ${items.length - 5} more` : "");
 
 /** Tracks which alerts are active, so each fires once and clears once. */
 export class Alerts {
@@ -115,6 +126,56 @@ export class Alerts {
     const n = (this.failures.get(name) ?? 0) + 1;
     this.failures.set(name, n);
     if (n >= 3) await this.raise(key, "critical", `the ${name} loop is failing`, `${n} passes in a row failed. Last error: ${error.message.slice(0, 500)}`);
+  }
+
+  /** What a settlement pass found that a person should look at. */
+  async settlement(env: Env, r: Pick<TickReport, "stuck" | "reverted" | "unconfirmed" | "errors">) {
+    const pulls = `pulls:${env}`;
+    if (r.stuck.length > 0) {
+      await this.raise(
+        pulls,
+        "critical",
+        `${env} payments cannot be collected`,
+        `${r.stuck.length} subscription(s) owe money that we fail to pull, for a reason that is not the customer's. They stay active and are retried. ${list(r.stuck.map((s) => `${s.subscriptionId}: ${s.reason}`))}`,
+      );
+    } else if (r.errors.length === 0) {
+      await this.clear(pulls, `${env} payments are collected again`, "No subscription is waiting on a pull that failed for our reasons.");
+    }
+    for (const p of r.reverted) {
+      await this.raise(
+        `reverted:${p.paymentId}`,
+        "critical",
+        `a ${env} payment was reversed`,
+        `Payment ${p.paymentId} (transaction ${p.signature}) was reported as paid, but the transaction is not on the cluster. Its invoice was reopened if it can still be collected, and any credits it bought were taken back.`,
+      );
+    }
+    const unconfirmed = `unconfirmed:${env}`;
+    if (r.unconfirmed.length > 0) {
+      await this.raise(
+        unconfirmed,
+        "warning",
+        `${env} payments could not be verified`,
+        `The cluster has no record of ${r.unconfirmed.length} payment(s) and the on-chain counter cannot settle it. They still count as paid. Look the transactions up in an explorer. ${list(r.unconfirmed.map((p) => `${p.paymentId}: ${p.signature}`))}`,
+      );
+    } else if (r.errors.length === 0) {
+      await this.clear(unconfirmed, `${env} payments are verified`, "Every payment is accounted for.");
+    }
+  }
+
+  /** What a reconciliation pass found that a person should look at. */
+  async reconciliation(env: Env, r: Pick<ReconcileReport, "vanished" | "errors">) {
+    const key = `vanished:${env}`;
+    const v = r.vanished[0];
+    if (v) {
+      await this.raise(
+        key,
+        "critical",
+        `${v.missing} ${env} subscriptions vanished on-chain at once`,
+        `${v.missing} of ${v.checked} on-chain records read as missing in one pass. That is more likely a wrong or lagging RPC endpoint than customers leaving, so none was ended. Check NUMMO_${env.toUpperCase()}_RPC_URL. If they really are gone, raise NUMMO_MASS_MISSING_LIMIT.`,
+      );
+    } else if (r.errors.length === 0) {
+      await this.clear(key, `${env} subscriptions are visible on-chain again`, "The reconciler reads their records again.");
+    }
   }
 
   /** Check each puller's SOL balance. */

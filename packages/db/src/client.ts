@@ -12,6 +12,9 @@ export type Scope = { orgId: string; env: Env };
 
 export function createDb(url: string = process.env.DATABASE_URL ?? "postgres://nummo:nummo@localhost:5434/nummo") {
   const pool = new pg.Pool({ connectionString: url, max: Number(process.env.DB_POOL_MAX ?? 20) });
+  // An idle connection that drops (a database restart, a proxy timeout) is reported here, and the pool
+  // replaces it. With nobody listening, Node treats the event as an uncaught exception and exits.
+  pool.on("error", (e) => console.error("postgres: idle connection lost", e.message));
   const db = drizzle(pool, { schema });
   return { db, pool, close: () => pool.end() };
 }

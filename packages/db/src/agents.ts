@@ -7,20 +7,26 @@
  * and a usage event, against a customer. When the caller was not identified by
  * the merchant, the customer is the paying wallet (`wallet:<address>`), so
  * agents show up in the same customer list as subscribers.
+ *
+ * A credit pack bought the same way (`recordPaidTopUp`) is an invoice of kind
+ * `topup` with a grant instead of a usage event, and the first one a wallet buys
+ * comes with a spend key (./spend-keys.ts).
  */
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { type TokenKind, TOKEN_KINDS } from "@usenummo/config";
-import { divCeil, formatBaseUnits, formatQty, qty, type Qty } from "@usenummo/core";
+import { divCeil, formatBaseUnits, formatQty, poolBalance, poolsFor, qty, type Qty, topUpQuantity } from "@usenummo/core";
 import type { Db, Scope } from "./client.ts";
 import { NummoError } from "./errors.ts";
 import { newId } from "./ids.ts";
 import { check, type CheckResult, type TrackResult, trackInCtx } from "./operations.ts";
 import { customers, customerWallets, invoiceLines, invoices, payments, usageEvents } from "./schema.ts";
-import { inCustomerTx } from "./snapshot.ts";
+import { type CustomerCtx, inCustomerTx } from "./snapshot.ts";
 import { emit } from "./subscriptions.ts";
-import { loadEnvSettings, topUpDestination } from "./billing.ts";
+import { grantTopUp, loadEnvSettings, topUpDestination } from "./billing.ts";
 import { loadCatalog } from "./catalog.ts";
+import { updateIntent } from "./payment-intents.ts";
+import { hasLiveKey, insertSpendKey, type KeyRef } from "./spend-keys.ts";
 
 // ------------------------------------------------------------------ pay per use
 
@@ -71,11 +77,75 @@ export type PaidUsageInput = {
   protocol: "x402" | "mpp";
   idempotencyKey?: string;
   properties?: Record<string, unknown>;
+  /** The payment intent this settles; marked recorded in the same transaction. */
+  intent?: { id: string; served: boolean };
 };
 
 export type PaidUsageResult = TrackResult & {
   paid: { protocol: "x402" | "mpp"; signature: string; amount: string; wallet: string | null; invoiceId: string };
 };
+
+export type PaidTransfer = { amount: bigint; signature: string; protocol: "x402" | "mpp"; wallet?: string };
+
+/**
+ * The customer behind a payment: the one the merchant named, or the paying
+ * wallet. A wallet customer starts on no plan: it pays for what it uses, and a
+ * free plan's grant would be free credits for every new wallet.
+ */
+async function payingCustomer(db: Db, scope: Scope, customerId: string | undefined, wallet: string | undefined): Promise<string> {
+  if (customerId) return customerId;
+  if (!wallet) throw new NummoError("invalid_request", "a payment needs a customer id or the paying wallet");
+  const id = walletCustomerId(wallet);
+  await db
+    .insert(customers)
+    .values({ ...scope, id, name: `Agent ${wallet.slice(0, 4)}…${wallet.slice(-4)}` })
+    .onConflictDoNothing();
+  return id;
+}
+
+/** The paid invoice, the payment and their webhooks for money that has already moved. */
+async function recordTransfer(ctx: CustomerCtx, kind: "topup" | "pay_per_use", t: PaidTransfer, line: { featureId: string; quantity: string }) {
+  const { tx, scope, customerId, now } = ctx;
+  if (t.wallet) {
+    await tx.insert(customerWallets).values({ ...scope, customerId, address: t.wallet, verifiedAt: now }).onConflictDoNothing();
+  }
+  const invoiceId = newId("inv");
+  await tx.insert(invoices).values({
+    id: invoiceId,
+    ...scope,
+    customerId,
+    subscriptionId: null,
+    kind,
+    periodStart: now,
+    total: t.amount,
+    amountPaid: t.amount,
+    status: "paid",
+    paidAt: now,
+  });
+  await tx.insert(invoiceLines).values({ id: newId("il"), invoiceId, kind, ...line, amount: t.amount });
+  await tx.insert(payments).values({
+    id: newId("pay"),
+    ...scope,
+    customerId,
+    subscriptionId: null,
+    invoiceId,
+    signature: t.signature,
+    amount: t.amount,
+    protocol: t.protocol,
+    wallet: t.wallet ?? null,
+    status: "confirmed",
+  });
+  const common = { invoiceId, subscriptionId: null, customerId, kind, ...line };
+  await emit(tx, scope, "invoice.finalized", { ...common, total: formatBaseUnits(t.amount) });
+  await emit(tx, scope, "payment.succeeded", {
+    ...common,
+    protocol: t.protocol,
+    wallet: t.wallet ?? null,
+    amount: formatBaseUnits(t.amount),
+    signature: t.signature,
+  });
+  return invoiceId;
+}
 
 /**
  * Record a request that was paid on the spot: invoice, payment and usage event
@@ -83,116 +153,203 @@ export type PaidUsageResult = TrackResult & {
  * paid for. Recording the same signature twice returns the first result.
  */
 export async function recordPaidUsage(db: Db, scope: Scope, input: PaidUsageInput): Promise<PaidUsageResult> {
-  const customerId = input.customerId ?? (input.wallet ? walletCustomerId(input.wallet) : null);
-  if (!customerId) throw new NummoError("invalid_request", "a paid request needs a customer id or the paying wallet");
-  if (!input.customerId && input.wallet) {
-    // A wallet customer starts on no plan: it pays per request, so a free plan's grant would never be used.
-    await db
-      .insert(customers)
-      .values({ ...scope, id: customerId, name: `Agent ${input.wallet.slice(0, 4)}…${input.wallet.slice(-4)}` })
-      .onConflictDoNothing();
-  }
-  const idempotencyKey = input.idempotencyKey ?? `pay:${input.signature}`;
-
+  const customerId = await payingCustomer(db, scope, input.customerId, input.wallet);
+  const paymentKey = `pay:${input.signature}`;
   return inCustomerTx(
     db,
     scope,
     customerId,
     async (ctx) => {
-      const [prevPayment] = await ctx.tx.select().from(payments).where(eq(payments.signature, input.signature));
-      if (prevPayment) {
+      const eventUnder = async (customer: string, keys: string[]) => {
         const [ev] = await ctx.tx
           .select({ result: usageEvents.result })
           .from(usageEvents)
-          .where(and(eq(usageEvents.orgId, scope.orgId), eq(usageEvents.env, scope.env), eq(usageEvents.customerId, prevPayment.customerId), eq(usageEvents.idempotencyKey, idempotencyKey)));
+          .where(and(eq(usageEvents.orgId, scope.orgId), eq(usageEvents.env, scope.env), eq(usageEvents.customerId, customer), inArray(usageEvents.idempotencyKey, keys)));
+        return ev?.result as PaidUsageResult | undefined;
+      };
+      const [prevPayment] = await ctx.tx.select().from(payments).where(eq(payments.signature, input.signature));
+      if (prevPayment) {
+        const ev = await eventUnder(prevPayment.customerId, [paymentKey, ...(input.idempotencyKey ? [input.idempotencyKey] : [])]);
         if (!ev) throw new NummoError("invalid_request", "this payment was already recorded");
-        return { ...(ev.result as PaidUsageResult), replayed: true };
+        if (input.intent) await updateIntent(ctx.tx, input.intent.id, { status: "recorded", signature: input.signature, error: null });
+        return { ...ev, replayed: true };
       }
       const f = ctx.catalog.features.get(input.featureId);
       if (!f || f.type !== "metered") throw new NummoError("feature_not_found", `metered feature ${input.featureId} not found`);
 
-      if (input.wallet) {
-        await ctx.tx
-          .insert(customerWallets)
-          .values({ ...scope, customerId, address: input.wallet, verifiedAt: ctx.now })
-          .onConflictDoNothing();
-      }
-      const invoiceId = newId("inv");
-      await ctx.tx.insert(invoices).values({
-        id: invoiceId,
-        ...scope,
-        customerId,
-        subscriptionId: null,
-        kind: "pay_per_use",
-        periodStart: ctx.now,
-        total: input.amount,
-        amountPaid: input.amount,
-        status: "paid",
-        paidAt: ctx.now,
-      });
-      await ctx.tx
-        .insert(invoiceLines)
-        .values({ id: newId("il"), invoiceId, kind: "pay_per_use", featureId: input.featureId, quantity: input.value, amount: input.amount });
-      await ctx.tx.insert(payments).values({
-        id: newId("pay"),
-        ...scope,
-        customerId,
-        subscriptionId: null,
-        invoiceId,
-        signature: input.signature,
-        amount: input.amount,
-        protocol: input.protocol,
-        wallet: input.wallet ?? null,
-        status: "confirmed",
-      });
-
+      const value = formatQty(qty(input.value));
+      const invoiceId = await recordTransfer(ctx, "pay_per_use", input, { featureId: f.id, quantity: value });
       const id = newId("evt");
-      const paid = { protocol: input.protocol, signature: input.signature, amount: formatBaseUnits(input.amount), wallet: input.wallet ?? null, invoiceId };
       const result: PaidUsageResult = {
         id,
         customerId,
-        featureId: input.featureId,
-        value: formatQty(qty(input.value)),
+        featureId: f.id,
+        value,
         deducted: [],
         overage: null,
         unabsorbed: "0",
         replayed: false,
-        paid,
+        paid: { protocol: input.protocol, signature: input.signature, amount: formatBaseUnits(input.amount), wallet: input.wallet ?? null, invoiceId },
       };
+      // A second payment under a used idempotency key is still money received: record it under its own key.
+      const taken = input.idempotencyKey ? await eventUnder(customerId, [input.idempotencyKey]) : undefined;
       await ctx.tx.insert(usageEvents).values({
         id,
         ...scope,
         customerId,
-        featureId: input.featureId,
-        value: result.value,
+        featureId: f.id,
+        value,
         properties: { ...(input.properties ?? {}), paid: { protocol: input.protocol, signature: input.signature } },
-        idempotencyKey,
+        idempotencyKey: input.idempotencyKey && !taken ? input.idempotencyKey : paymentKey,
         occurredAt: ctx.now,
         result,
       });
-
-      await emit(ctx.tx, scope, "invoice.finalized", {
-        invoiceId,
-        subscriptionId: null,
-        customerId,
-        kind: "pay_per_use",
-        total: paid.amount,
-        featureId: input.featureId,
-        quantity: result.value,
-      });
-      await emit(ctx.tx, scope, "payment.succeeded", {
-        invoiceId,
-        subscriptionId: null,
-        customerId,
-        kind: "pay_per_use",
-        protocol: input.protocol,
-        wallet: paid.wallet,
-        amount: paid.amount,
-        signature: input.signature,
-      });
+      if (input.intent) {
+        const { idempotencyKey, properties } = input;
+        await updateIntent(ctx.tx, input.intent.id, {
+          status: "recorded",
+          signature: input.signature,
+          wallet: input.wallet ?? null,
+          error: null,
+          details: { idempotencyKey, properties, served: input.intent.served },
+        });
+      }
       return result;
     },
     { create: !!input.customerId },
+  );
+}
+
+/** The usage recorded for a customer under an idempotency key, if any. */
+export async function findUsage(db: Db, scope: Scope, customerId: string, idempotencyKey: string): Promise<TrackResult | PaidUsageResult | null> {
+  const [ev] = await db
+    .select({ result: usageEvents.result })
+    .from(usageEvents)
+    .where(and(eq(usageEvents.orgId, scope.orgId), eq(usageEvents.env, scope.env), eq(usageEvents.customerId, customerId), eq(usageEvents.idempotencyKey, idempotencyKey)));
+  return ev ? { ...(ev.result as TrackResult), replayed: true } : null;
+}
+
+/** Whether a customer has been recorded. `check` would create it, which a wallet nobody has paid from must not be. */
+export async function customerExists(db: Db, scope: Scope, id: string): Promise<boolean> {
+  const [c] = await db
+    .select({ id: customers.id })
+    .from(customers)
+    .where(and(eq(customers.orgId, scope.orgId), eq(customers.env, scope.env), eq(customers.id, id)));
+  return !!c;
+}
+
+// ------------------------------------------------------------------ credit packs
+
+export type TopUpOffer = {
+  featureId: string;
+  /** USDC for `per` units, and the smallest and largest purchase in USDC. */
+  price: string;
+  per: string;
+  min: string;
+  max: string;
+};
+
+/** The top-up that adds to a feature's balance: its own, or its credit system's. Null when none is for sale. */
+export async function topUpOfferFor(db: Db, scope: Scope, featureId: string): Promise<TopUpOffer | null> {
+  const { topUps } = await loadEnvSettings(db, scope);
+  if (!topUps.length) return null;
+  const credit = (await loadCatalog(db, scope)).creditRates.get(featureId)?.creditFeatureId;
+  const t = topUps.find((x) => x.feature === featureId) ?? topUps.find((x) => x.feature === credit);
+  if (!t) return null;
+  const usdc = (v: string) => formatBaseUnits(BigInt(v));
+  return { featureId: t.feature, price: usdc(t.price), per: t.per, min: usdc(t.min), max: usdc(t.max) };
+}
+
+export type TopUpQuote = { featureId: string; quantity: string; amount: bigint; payTo: string; offer: TopUpOffer };
+
+/** What `amount` base units buy of a feature now, the smallest purchase by default. */
+export async function quoteTopUp(db: Db, scope: Scope, featureId: string, amount?: bigint): Promise<TopUpQuote> {
+  const { topUps } = await loadEnvSettings(db, scope);
+  const t = topUps.find((x) => x.feature === featureId);
+  const offer = t && (await topUpOfferFor(db, scope, featureId));
+  if (!t || !offer) throw new NummoError("topup_not_available", `${featureId} cannot be topped up; add it to topUps in the pricing config`);
+  const pay = amount ?? BigInt(t.min);
+  if (pay < BigInt(t.min) || pay > BigInt(t.max)) {
+    throw new NummoError("invalid_request", `a top-up of ${featureId} is between ${offer.min} and ${offer.max} USDC`);
+  }
+  const payTo = await topUpDestination(db, scope);
+  if (!payTo) throw new NummoError("topup_not_available", "no merchant wallet to pay: set payTo in the pricing config, or publish a plan");
+  return { featureId, quantity: formatQty(topUpQuantity(pay, { price: BigInt(t.price), per: qty(t.per) })), amount: pay, payTo, offer };
+}
+
+function balanceIn(ctx: CustomerCtx, featureId: string): Qty {
+  if (!ctx.catalog.features.has(featureId)) return 0n;
+  const own = poolsFor(ctx.catalog, ctx.snapshot, featureId, ctx.now).find((p) => p.featureId === featureId);
+  return own ? poolBalance(own, ctx.now) : 0n;
+}
+
+export type PaidTopUpInput = PaidTransfer & {
+  intentId: string;
+  /** Null: the paying wallet becomes the customer. */
+  customerId: string | null;
+  featureId: string;
+  quantity: string;
+  /** False on any path that is not the first answer to the payment: a key is shown once, to whoever paid. */
+  issueKey: boolean;
+};
+
+export type PaidTopUpResult = {
+  customerId: string;
+  invoiceId: string;
+  balance: { featureId: string; remaining: string };
+  /** A new spend key, when this payment made the wallet a customer. */
+  key: string | null;
+  /** The transfer was in the ledger already; nothing was granted. */
+  replayed: boolean;
+};
+
+/**
+ * Record a credit pack that has been paid for: invoice, payment, grant and, for
+ * a wallet's first pack, a spend key, in one customer transaction. One transfer
+ * grants once: `payments.signature` is unique.
+ *
+ * No key is made when the wallet already holds a balance or a working key.
+ * Whoever sends the payment would get to spend that too, and a payment header is
+ * not proof of owning the wallet. SIGN-IN-WITH-X is (packages/agents).
+ */
+export async function recordPaidTopUp(db: Db, scope: Scope, input: PaidTopUpInput): Promise<PaidTopUpResult> {
+  const customerId = await payingCustomer(db, scope, input.customerId ?? undefined, input.wallet);
+  return inCustomerTx(
+    db,
+    scope,
+    customerId,
+    async (ctx) => {
+      const [prev] = await ctx.tx.select().from(payments).where(eq(payments.signature, input.signature));
+      if (prev) {
+        await updateIntent(ctx.tx, input.intentId, { status: "recorded", error: null });
+        return { customerId: prev.customerId, invoiceId: prev.invoiceId!, balance: { featureId: input.featureId, remaining: formatQty(balanceIn(ctx, input.featureId)) }, key: null, replayed: true };
+      }
+      const before = balanceIn(ctx, input.featureId);
+      const isNew = !input.customerId && ctx.snapshot.grants.every((g) => g.remaining === 0n) && !(await hasLiveKey(ctx.tx, scope, customerId, ctx.now));
+      const quantity = formatQty(qty(input.quantity));
+      const invoiceId = await recordTransfer(ctx, "topup", input, { featureId: input.featureId, quantity });
+      await grantTopUp(ctx, input.featureId, quantity, invoiceId);
+      const key = input.issueKey && isNew ? (await insertSpendKey(ctx.tx, scope, { customerId, name: "Issued with a credit purchase" })).key : null;
+      await updateIntent(ctx.tx, input.intentId, { status: "recorded", signature: input.signature, wallet: input.wallet ?? null, error: null });
+      return { customerId, invoiceId, balance: { featureId: input.featureId, remaining: formatQty(before + qty(quantity)) }, key, replayed: false };
+    },
+    { create: !!input.customerId },
+  );
+}
+
+/** A new spend key for a wallet that has proven itself, with what it can spend. Null when the wallet has never paid here. */
+export async function issueWalletKey(db: Db, scope: Scope, wallet: string, featureId: string) {
+  const customerId = walletCustomerId(wallet);
+  if (!(await customerExists(db, scope, customerId))) return null;
+  return inCustomerTx(
+    db,
+    scope,
+    customerId,
+    async (ctx) => {
+      const { key } = await insertSpendKey(ctx.tx, scope, { customerId, name: "Issued to a signed-in wallet" });
+      return { customerId, key, balance: { featureId, remaining: formatQty(balanceIn(ctx, featureId)) } };
+    },
+    { create: false },
   );
 }
 
@@ -219,7 +376,7 @@ function tokenQty(v: string | undefined, kind: string): Qty {
   return q;
 }
 
-export type TrackTokensInput = {
+export type TrackTokensInput = KeyRef & {
   customerId: string;
   model: string;
   usage: TokenUsage;
@@ -253,6 +410,8 @@ export async function trackTokens(db: Db, scope: Scope, input: TrackTokensInput)
         idempotencyKey: input.idempotencyKey ? `${input.idempotencyKey}:${e.kind}` : undefined,
         properties: { ...(input.properties ?? {}), model: input.model, tokens: e.kind },
         occurredAt: input.occurredAt,
+        keyId: input.keyId,
+        key: input.key,
       });
       results.push({ ...r, kind: e.kind });
     }
@@ -268,7 +427,7 @@ export async function trackTokens(db: Db, scope: Scope, input: TrackTokensInput)
 export async function checkTokens(
   db: Db,
   scope: Scope,
-  input: { customerId: string; model: string; usage: TokenUsage },
+  input: KeyRef & { customerId: string; model: string; usage: TokenUsage },
 ): Promise<CheckResult & { model: string }> {
   const m = await modelFeatures(db, scope, input.model);
   const catalogRates = await rateMap(db, scope, m);
@@ -283,7 +442,8 @@ export async function checkTokens(
   const outRate = catalogRates.get("output")!;
   // Output-token equivalent of the whole call, rounded up.
   const required = divCeil(credits, outRate);
-  const r = await check(db, scope, { customerId: input.customerId, featureId: m.features.output, requiredBalance: formatQty(required) });
+  const { customerId, keyId, key } = input;
+  const r = await check(db, scope, { customerId, keyId, key, featureId: m.features.output, requiredBalance: formatQty(required) });
   return { ...r, model: input.model };
 }
 

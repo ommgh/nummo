@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from "react";
-import { CheckIcon, CopyIcon, ArrowSquareOutIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { CheckIcon, CopyIcon, ArrowSquareOutIcon, WarningCircleIcon, WarningIcon } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { explorerAddress, explorerTx, short } from "@/lib/format";
 import { useSession } from "@/dashboard/session";
@@ -26,6 +27,8 @@ const TONE: Record<string, "ok" | "warn" | "bad" | "muted"> = {
   finalized: "ok",
   confirmed: "ok",
   completed: "ok",
+  succeeded: "ok",
+  trial: "ok",
   past_due: "bad",
   uncollectible: "bad",
   dead: "bad",
@@ -35,6 +38,10 @@ const TONE: Record<string, "ok" | "warn" | "bad" | "muted"> = {
   pending: "warn",
   open: "warn",
   retrying: "warn",
+  queued: "warn",
+  processing: "warn",
+  unconfirmed: "warn",
+  not_recorded: "bad",
   ended: "muted",
   draft: "muted",
   sunset: "muted",
@@ -105,6 +112,84 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
     >
       {done ? <CheckIcon className="text-success" /> : <CopyIcon />}
     </Button>
+  );
+}
+
+/** A block of code to paste, with a copy button. */
+export function Snippet({ code, className }: { code: string; className?: string }) {
+  return (
+    <div className={cn("relative border bg-muted/30", className)}>
+      <pre className="overflow-x-auto p-4 pr-12 text-xs leading-relaxed">{code}</pre>
+      <div className="absolute top-2 right-2 rounded-lg bg-card">
+        <CopyButton value={code} />
+      </div>
+    </div>
+  );
+}
+
+/** How much of a limit is used. Turns red once it is all gone. */
+export function Meter({ value, max, label }: { value: number; max: number; label: string }) {
+  const pct = max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0;
+  return (
+    <div aria-label={label} aria-valuemax={max} aria-valuemin={0} aria-valuenow={Math.min(value, max)} className="h-1.5 bg-muted" role="meter">
+      <div className={cn("h-full", pct >= 100 ? "bg-destructive" : "bg-primary")} style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+/** Shows a secret that is worth copying before the dialog closes; clicking beside it does not close it. */
+export function SecretDialog({ title, description, secret, usage, onClose }: { title: ReactNode; description: ReactNode; secret: string | null; usage?: string; onClose: () => void }) {
+  return (
+    <Dialog onOpenChange={(o) => !o && onClose()} open={secret !== null}>
+      <DialogContent className="*:min-w-0" onInteractOutside={(e) => e.preventDefault()}>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className="flex items-start gap-2">
+            <WarningIcon className="mt-0.5 size-4 shrink-0 text-warning" />
+            <span>{description}</span>
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex items-center gap-2 border bg-muted/30 p-3">
+          <code className="min-w-0 flex-1 break-all text-xs">{secret}</code>
+          {secret && <CopyButton value={secret} />}
+        </div>
+        {usage && <pre className="overflow-x-auto border bg-muted/20 p-3 text-[11px] text-muted-foreground">{usage}</pre>}
+        <DialogFooter>
+          <Button onClick={onClose}>Done</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Asks before something that cannot be undone. `onConfirm` reports its own errors. */
+export function ConfirmDialog({ open, title, children, action, onConfirm, onClose }: { open: boolean; title: ReactNode; children: ReactNode; action: string; onConfirm: () => Promise<void>; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog onOpenChange={(o) => !o && onClose()} open={open}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{children}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button onClick={onClose} variant="outline">
+            Cancel
+          </Button>
+          <Button
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              await onConfirm().finally(() => setBusy(false));
+              onClose();
+            }}
+            variant="destructive"
+          >
+            {action}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

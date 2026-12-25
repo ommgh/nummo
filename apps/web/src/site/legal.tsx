@@ -293,7 +293,7 @@ export function PrivacyPage() {
         <p>We do not sell personal data. We share it only with providers that help run the service, under their own security and privacy terms:</p>
         <ul>
           <li>
-            <strong>Railway</strong>, which hosts the servers and database;
+            <strong>our hosting provider</strong>, which runs the servers and database;
           </li>
           <li>
             <strong>our email provider</strong>, which delivers service email;
@@ -315,6 +315,7 @@ export function PrivacyPage() {
         <h2>7. How long we keep it</h2>
         <ul>
           <li>Account and billing data: while your account is open. When you ask us to delete it, we delete it within 30 days.</li>
+          <li>Your customers: deleting one through the API erases their identifier, name, email and event properties. Invoices, payments and usage totals stay under a random identifier.</li>
           <li>Database backups: kept up to 30 days, then overwritten.</li>
           <li>Server logs: kept by our host for its standard retention period.</li>
           <li>Rate-limit counters: in memory only, for minutes.</li>

@@ -10,6 +10,7 @@ import {
   type Instruction,
   type KeyPairSigner,
   type Rpc,
+  type RpcTransport,
   type SolanaRpcApi,
   type Transaction,
   address,
@@ -18,7 +19,8 @@ import {
   assertIsTransactionWithinSizeLimit,
   compileTransaction,
   createNoopSigner,
-  createSolanaRpc,
+  createDefaultRpcTransport,
+  createSolanaRpcFromTransport,
   createTransactionMessage,
   getBase64Decoder,
   getBase64EncodedWireTransaction,
@@ -33,6 +35,7 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signature,
   signTransactionMessageWithSigners,
+  SOLANA_ERROR__JSON_RPC__INVALID_PARAMS,
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   type SignatureBytes,
   verifySignature,
@@ -49,6 +52,9 @@ import {
   PlanStatus,
   UNKNOWN_INIT_ID,
   ZERO_ADDRESS,
+  type SubscriptionDelegation,
+  fetchAllMaybeSubscriptionAuthority,
+  fetchAllMaybeSubscriptionDelegation,
   fetchMaybePlan,
   fetchMaybeSubscriptionAuthority,
   fetchMaybeSubscriptionDelegation,
@@ -59,10 +65,12 @@ import {
   findSubscriptionAuthorityPda,
   findSubscriptionDelegationPda,
   getInitSubscriptionAuthorityOverlayInstructionAsync,
+  getRevokeAbandonedSubscriptionInstruction,
+  getRevokeSubscriptionOverlayInstruction,
   getSubscribeOverlayInstructionAsync,
   getTransferSubscriptionOverlayInstructionAsync,
 } from "@solana/subscriptions";
-import { classify } from "./errors.ts";
+import { classify, isAlreadyProcessed } from "./errors.ts";
 import {
   ActivationRejected,
   type ActivationInput,
@@ -87,6 +95,8 @@ export type SolanaChainOptions = {
   mint: string;
   /** Priority fee in micro-lamports per compute unit. Devnet works without; mainnet should set one. */
   priorityFeeMicroLamports?: bigint;
+  /** Give up on one RPC request after this long. Default 15 seconds. */
+  rpcTimeoutMs?: number;
 };
 
 /**
@@ -95,8 +105,10 @@ export type SolanaChainOptions = {
  * priority fee small, since it is paid per unit requested.
  */
 const CU_ACTIVATION = 100_000;
-/** A plan change adds a cancel to the activation. */
+/** A plan change adds a cancel to the activation; a returning customer adds the close of the old record. */
 const CU_CHANGE = 130_000;
+/** getMultipleAccounts takes at most 100 addresses. */
+const MAX_ACCOUNTS_PER_READ = 100;
 const CU_PULL = 20_000;
 const CU_SMALL = 30_000;
 
@@ -115,6 +127,36 @@ export async function withRateLimitRetry<T>(fn: () => Promise<T>, tries = 8): Pr
 }
 const rl = withRateLimitRetry;
 
+/** Without this, an endpoint that accepts a connection and never answers would hang the worker's pass for good. */
+function withTimeout(transport: RpcTransport, ms: number): RpcTransport {
+  return ((req: Parameters<RpcTransport>[0]) => {
+    const timeout = AbortSignal.timeout(ms);
+    return transport({ ...req, signal: req.signal ? AbortSignal.any([req.signal, timeout]) : timeout });
+  }) as RpcTransport;
+}
+
+/** Read in chunks the RPC accepts, keeping the order. */
+async function inChunks<A, B>(items: A[], read: (chunk: A[]) => Promise<B[]>): Promise<B[]> {
+  const out: B[] = [];
+  for (let i = 0; i < items.length; i += MAX_ACCOUNTS_PER_READ) out.push(...(await read(items.slice(i, i + MAX_ACCOUNTS_PER_READ))));
+  return out;
+}
+
+function toOnchainSubscription(subscriptionAddress: string, s: SubscriptionDelegation): OnchainSubscription {
+  return {
+    address: subscriptionAddress,
+    subscriber: s.header.delegator,
+    plan: s.header.delegatee,
+    payer: s.header.payer,
+    initId: s.header.initId,
+    amount: s.terms.amount,
+    periodHours: Number(s.terms.periodHours),
+    amountPulledInPeriod: s.amountPulledInPeriod,
+    currentPeriodStart: new Date(Number(s.currentPeriodStartTs) * 1000),
+    expiresAt: s.expiresAtTs === 0n ? null : new Date(Number(s.expiresAtTs) * 1000),
+  };
+}
+
 const b64 = { toBytes: (s: string) => getBase64Encoder().encode(s), fromBytes: (b: Uint8Array) => getBase64Decoder().decode(b) };
 
 export class SolanaChain implements Chain {
@@ -132,7 +174,7 @@ export class SolanaChain implements Chain {
     this.puller = opts.puller;
     this.pullerAddress = opts.puller.address;
     this.mint = opts.mint;
-    this.rpc = createSolanaRpc(opts.rpcUrl);
+    this.rpc = createSolanaRpcFromTransport(withTimeout(createDefaultRpcTransport({ url: opts.rpcUrl }), opts.rpcTimeoutMs ?? 15_000)) as Rpc<SolanaRpcApi>;
     this.priorityFee = opts.priorityFeeMicroLamports ?? 0n;
   }
 
@@ -204,26 +246,24 @@ export class SolanaChain implements Chain {
 
   async getSubscription(subscriptionAddress: string): Promise<OnchainSubscription | null> {
     const acc = await rl(() => fetchMaybeSubscriptionDelegation(this.rpc, address(subscriptionAddress), { commitment: "confirmed" }));
-    if (!acc.exists) return null;
-    const s = acc.data;
-    return {
-      address: subscriptionAddress,
-      subscriber: s.header.delegator,
-      plan: s.header.delegatee,
-      payer: s.header.payer,
-      initId: s.header.initId,
-      amount: s.terms.amount,
-      periodHours: Number(s.terms.periodHours),
-      amountPulledInPeriod: s.amountPulledInPeriod,
-      currentPeriodStart: new Date(Number(s.currentPeriodStartTs) * 1000),
-      expiresAt: s.expiresAtTs === 0n ? null : new Date(Number(s.expiresAtTs) * 1000),
-    };
+    return acc.exists ? toOnchainSubscription(subscriptionAddress, acc.data) : null;
+  }
+
+  async getSubscriptions(addresses: string[]): Promise<(OnchainSubscription | null)[]> {
+    const accs = await inChunks(addresses, (c) => rl(() => fetchAllMaybeSubscriptionDelegation(this.rpc, c.map((a) => address(a)), { commitment: "confirmed" })));
+    return accs.map((acc, i) => (acc.exists ? toOnchainSubscription(addresses[i]!, acc.data) : null));
   }
 
   async getAuthority(owner: string): Promise<OnchainAuthority | null> {
     const [pda] = await findSubscriptionAuthorityPda({ user: address(owner), tokenMint: address(this.mint) });
     const acc = await rl(() => fetchMaybeSubscriptionAuthority(this.rpc, pda, { commitment: "confirmed" }));
     return acc.exists ? { address: pda, initId: acc.data.initId } : null;
+  }
+
+  async getAuthorities(owners: string[]): Promise<(OnchainAuthority | null)[]> {
+    const pdas = await Promise.all(owners.map(async (o) => (await findSubscriptionAuthorityPda({ user: address(o), tokenMint: address(this.mint) }))[0]));
+    const accs = await inChunks(pdas, (c) => rl(() => fetchAllMaybeSubscriptionAuthority(this.rpc, c, { commitment: "confirmed" })));
+    return accs.map((acc, i) => (acc.exists ? { address: pdas[i]!, initId: acc.data.initId } : null));
   }
 
   async getSolBalance(owner: string): Promise<bigint> {
@@ -237,7 +277,13 @@ export class SolanaChain implements Chain {
       const { value } = await rl(() => this.rpc.getTokenAccountBalance(ata, { commitment: "confirmed" }).send());
       return BigInt(value.amount);
     } catch (e) {
-      if (/could not find account|Invalid param/i.test(String((e as Error).message))) return null;
+      // A wallet with no token account answers "invalid params: could not find account". Under
+      // NODE_ENV=production kit reduces the message to a code, but keeps the server's words in the context.
+      if (!isSolanaError(e, SOLANA_ERROR__JSON_RPC__INVALID_PARAMS)) throw e;
+      if (/could not find account/i.test(String(e.context.__serverMessage))) return null;
+      // Another provider's wording: ask the plain question.
+      const { value } = await rl(() => this.rpc.getAccountInfo(ata, { commitment: "confirmed", encoding: "base64" }).send());
+      if (value === null) return null;
       throw e;
     }
   }
@@ -254,6 +300,10 @@ export class SolanaChain implements Chain {
 
   async getBlockHeight(): Promise<bigint> {
     return rl(() => this.rpc.getBlockHeight({ commitment: "confirmed" }).send());
+  }
+
+  async getFinalizedBlockHeight(): Promise<bigint> {
+    return rl(() => this.rpc.getBlockHeight({ commitment: "finalized" }).send());
   }
 
   async getStatuses(signatures: string[]): Promise<TxStatus[]> {
@@ -277,8 +327,35 @@ export class SolanaChain implements Chain {
     const tokenProgram = await this.getTokenProgram();
     const subscriber = createNoopSigner(address(input.subscriber));
     const authority = await this.getAuthority(input.subscriber);
-    const ixs: Instruction[] = this.computeBudget(input.cancel ? CU_CHANGE : CU_ACTIVATION);
+    const ixs: Instruction[] = this.computeBudget(input.cancel || input.closeExisting ? CU_CHANGE : CU_ACTIVATION);
 
+    if (input.closeExisting) {
+      // First, because `subscribe` refuses an address that still holds data, and because a missing
+      // authority proves the record abandoned just as well before it is re-created below.
+      const { reason, payer } = input.closeExisting;
+      const subscriptionPda = address(await this.findSubscriptionAddress(plan.address, input.subscriber));
+      if (reason === "expired") {
+        ixs.push(
+          getRevokeSubscriptionOverlayInstruction({
+            authority: subscriber,
+            subscriptionPda,
+            planPda: address(plan.address),
+            // The program sends the rent to whoever paid it, and wants that account named when it is not the signer.
+            ...(payer === input.subscriber ? {} : { receiver: address(payer) }),
+          }),
+        );
+      } else {
+        const [subscriptionAuthority] = await findSubscriptionAuthorityPda({ user: address(input.subscriber), tokenMint: address(this.mint) });
+        ixs.push(
+          getRevokeAbandonedSubscriptionInstruction({
+            payer: this.puller,
+            subscriptionAccount: subscriptionPda,
+            subscriptionAuthority,
+            planPda: address(plan.address),
+          }),
+        );
+      }
+    }
     if (!authority) {
       ixs.push(
         await getInitSubscriptionAuthorityOverlayInstructionAsync({
@@ -453,7 +530,8 @@ export class SolanaChain implements Chain {
       return { ok: true };
     } catch (e) {
       // A preflight failure was never forwarded to a leader, so it cannot land later.
-      const definite = isSolanaError(e, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE);
+      // The exception is "already processed": the cluster has this very transaction, so its status decides.
+      const definite = isSolanaError(e, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE) && !isAlreadyProcessed(e);
       return { ok: false, definite, error: classify(e) };
     }
   }

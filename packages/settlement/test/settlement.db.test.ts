@@ -79,7 +79,7 @@ afterEach(() => {
 afterAll(closeTestDb);
 
 const chains = () => ({ test: chain });
-const tick = () => settleAll(db, chains(), settings, chain.now());
+const tick = () => settleAll(db, chains(), settings);
 
 async function subscribe(customerId: string, balance: bigint) {
   const a = await attach(db, scope, { customerId, planId: "pro" }, { publicUrl: settings.publicUrl });
@@ -319,7 +319,14 @@ describe("reconciliation", () => {
   test("closing the subscription authority ends the subscription", async () => {
     const { subscriptionId, wallet } = await subscribe("k2", usdc("20"));
     chain.closeAuthority(wallet);
-    await reconcileAll(db, chains());
+    // One read is not enough (an RPC node can lag); three over five minutes are. The other tests'
+    // subscriptions are missing on this chain, which would otherwise look like an RPC fault.
+    const all = { massMissingLimit: Number.MAX_SAFE_INTEGER };
+    for (let i = 0; i < 3; i++) {
+      expect((await sub(subscriptionId)).status).toBe("active");
+      await reconcileAll(db, chains(), all);
+      chain.advance(3 * 60_000);
+    }
     expect((await sub(subscriptionId)).endedReason).toBe("authority_closed");
   });
 });

@@ -56,6 +56,8 @@ plan({
 | --- | --- |
 | `price` | Base price and period. Periods are hours or days (`"12h"`, `"30d"`); there are no calendar months on-chain. Omit for a free plan. |
 | `default: true` | Every new customer starts here, and anyone whose paid plan ends falls back to it. Must be free. One per config. |
+| `autopay` | A signed limit with no price, for a merchant that bills on its own: `{ cap: usdc("100"), period: "30d" }`. Instead of `price`. See [below](#autopay-plans). |
+| `trial` | Free time before the first charge, e.g. `"7d"`. Needs a price above 0 and must be shorter than its period. See [below](#trials). |
 | `isAddon: true` | Stacks on top of the main plan instead of replacing it. |
 | `included` | Amount granted per reset. `0` for pure pay as you go. |
 | `reset` | `"period"` (each billing period of a paid plan), a duration, or `"never"`. |
@@ -68,13 +70,55 @@ Every paid plan version becomes one Solana Subscriptions plan whose amount is th
 
 ```
 ceiling = base price + every overage cap + every autoTopUp price × maxPerPeriod
+ceiling = autopay cap                      (an autopay plan)
 ```
 
 The customer signs that ceiling once at checkout, and the program enforces it. nummo collects up to it with partial pulls: the base fee at each period start, overage as it accrues, refills when they trigger.
 
 ### Versions
 
-The price, period, overage terms and automatic top-ups are frozen once a version exists, because customers signed them. Change any of them by adding a new `version`; existing subscribers stay on the old one. Names and included amounts can change in place.
+The price, period, autopay cap, overage terms and automatic top-ups are frozen once a version exists, because customers signed them. Change any of them by adding a new `version`; existing subscribers stay on the old one. Names, included amounts and the trial can change in place: a new trial length applies to checkouts created after it, never to a trial already running.
+
+## Autopay plans
+
+```ts
+plan({ id: "autopay", version: 1, name: "Pay by wallet", autopay: { cap: usdc("100"), period: "30d" } })
+```
+
+For a merchant that already works out its own bills and wants nummo only to collect them. The customer signs the cap once and pays nothing then; your backend calls `POST /v1/charges` with each amount ([billing flows](billing-flows.md#autopay-charges)). The cap is the most that can be charged in one period, over all charges.
+
+An autopay plan has no `price`, `trial`, `overage` or `autoTopUp`, and cannot be the default plan. `items` is optional: add features if the plan should also grant them.
+
+## Trials
+
+```ts
+plan({ id: "pro", version: 1, name: "Pro", price: { amount: usdc("20"), period: "30d" }, trial: "7d", items: [...] })
+```
+
+The customer signs at checkout and nothing is pulled. The on-chain period starts at that signature, so the first charge, at the trial's end, covers only the rest of it: 20 × 23 ÷ 30 = 15.333333 USDC here, rounded down. Later periods cost the full price. A customer gets one trial, and a wallet one trial of each plan. See [billing flows](billing-flows.md#trials).
+
+## Discount codes
+
+```ts
+defineConfig({
+  ...,
+  discounts: [
+    { code: "LAUNCH20", percentOff: 20, periods: 3 },
+    { code: "FRIENDS", amountOff: usdc("5"), periods: "forever", plans: ["pro"], maxRedemptions: 100, expiresAt: "2027-06-30" },
+  ],
+});
+```
+
+| Field | Meaning |
+| --- | --- |
+| `code` | 2 to 40 letters, digits, `-` or `_`. Case does not matter. |
+| `percentOff` or `amountOff` | One of them. A percentage above 0 and up to 100 (decimals allowed), or an amount. The discount is rounded up to the next base unit and is never more than the base fee. |
+| `periods` | How many billing periods it covers, counted from the subscription's first, or `"forever"`. A trial's period counts as one. |
+| `plans` | The plans it applies to. Default: every plan with a price. |
+| `maxRedemptions` | How many customers can use it. |
+| `expiresAt` | The last moment it can be redeemed. A discount already redeemed keeps running. |
+
+A discount lowers only the base fee that is pulled. The ceiling the customer signs is the plan's, so a code needs no new plan version and nothing on-chain changes. Terms are copied when a customer redeems a code: editing or removing it later does not change what they pay.
 
 ## One-off top-ups
 
@@ -134,7 +178,7 @@ Track a model call with `nummo.trackTokens` and check one up front with `nummo.c
 ## Applying it
 
 ```bash
-nummo push                 # shows the diff, asks, applies
+nummo push                 # shows the diff (features, plans, discount codes), asks, applies
 nummo push --yes           # for CI
 nummo plans                # each version, its ceiling, and whether it is on-chain
 nummo plans publish --keypair merchant.json   # or the dashboard's "Publish with wallet"

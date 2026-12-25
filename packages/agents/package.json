@@ -9,9 +9,11 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@solana/kit": "^7.1.1",
     "@solana/pay-kit": "0.13.1",
     "@usenummo/core": "workspace:*",
     "@usenummo/db": "workspace:*",
+    "@usenummo/settlement": "workspace:*",
     "mppx": "^0.20.1"
   }
 }

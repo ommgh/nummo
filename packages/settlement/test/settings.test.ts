@@ -34,3 +34,30 @@ test("mainnet chain: USDC only unless allowed, priority fee by default, warnings
   await chainsFromEnv({ NUMMO_LIVE_PULLER_KEY: key, NUMMO_LIVE_PRIORITY_FEE: "0", NUMMO_LIVE_RPC_URL: "https://rpc.example" }, (m) => zero.push(m));
   expect(zero).toEqual([expect.stringContaining("no priority fee")]);
 });
+
+test("production needs a public URL: it is written into on-chain plan metadata", () => {
+  expect(() => settingsFromEnv({ NODE_ENV: "production" })).toThrow(/NUMMO_PUBLIC_URL/);
+  expect(settingsFromEnv({ NODE_ENV: "production", NUMMO_PUBLIC_URL: "https://bill.example.com/" }).publicUrl).toBe("https://bill.example.com");
+  expect(settingsFromEnv({}).publicUrl).toBe("http://localhost:8787");
+});
+
+test("a relative puller key path is taken from the repository root, whatever the working directory", async () => {
+  const { keyBytes } = await import("../src/index.ts");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { basename } = await import("node:path");
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  // node_modules is ignored by git and always there.
+  const dir = mkdtempSync(`${root}node_modules/.key-test-`);
+  const cwd = process.cwd();
+  try {
+    writeFileSync(`${dir}/k.json`, "[1,2,3]");
+    process.chdir(fileURLToPath(new URL("../", import.meta.url)));
+    expect(keyBytes(`./node_modules/${basename(dir)}/k.json`)).toEqual(Uint8Array.of(1, 2, 3));
+    expect(keyBytes(`${dir}/k.json`)).toEqual(Uint8Array.of(1, 2, 3));
+    expect(keyBytes(" [4,5]")).toEqual(Uint8Array.of(4, 5));
+  } finally {
+    process.chdir(cwd);
+    rmSync(dir, { recursive: true });
+  }
+});

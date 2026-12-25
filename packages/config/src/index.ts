@@ -52,6 +52,8 @@ export type PlanItemInput = {
   };
 };
 
+type Duration = `${number}d` | `${number}h` | number;
+
 export type PlanInput = {
   id: string;
   version: number;
@@ -60,8 +62,42 @@ export type PlanInput = {
   default?: boolean;
   isAddon?: boolean;
   /** Base price per period. Omit for a free plan. */
-  price?: { amount: BaseUnits; period: `${number}d` | `${number}h` | number };
-  items: PlanItemInput[];
+  price?: { amount: BaseUnits; period: Duration };
+  /**
+   * Instead of a price: the customer signs once for "up to `cap` every
+   * `period`", nothing is charged then, and `POST /v1/charges` collects the
+   * amounts you work out yourself. `cap` is the on-chain ceiling.
+   */
+  autopay?: { cap: BaseUnits; period: Duration };
+  /**
+   * Free time before the first charge, shorter than the period. The customer
+   * signs at checkout and nothing is pulled until it ends; the first charge
+   * covers what is left of that period.
+   */
+  trial?: Duration;
+  items?: PlanItemInput[];
+};
+
+/**
+ * A code that lowers the base price of a plan. It never changes the on-chain
+ * ceiling the customer signs. A change applies to new uses only: a customer
+ * keeps the terms the code had when they used it.
+ */
+export type DiscountInput = {
+  /** Letters, digits, "-" and "_". Customers may type it in any case. */
+  code: string;
+  /** Percentage of the base price, such as 20 or "12.5". Give this or `amountOff`. */
+  percentOff?: number | string;
+  /** Base units off the base price of each period. */
+  amountOff?: BaseUnits;
+  /** How many billing periods it lasts, from the first. */
+  periods: number | "forever";
+  /** Plan ids it works on. Default: every plan with a base price. */
+  plans?: string[];
+  /** Most customers that may use it. */
+  maxRedemptions?: number;
+  /** When it stops being accepted. Discounts already running go on. */
+  expiresAt?: string | Date;
 };
 
 /** A one-off purchase of a feature's balance: `price` base units buys `per` units. */
@@ -128,6 +164,7 @@ export type ConfigInput = {
   topUps?: TopUpInput[];
   payPerUse?: PayPerUseInput[];
   models?: ModelsInput;
+  discounts?: DiscountInput[];
 };
 
 export function feature<const F extends FeatureInput>(f: F): F {
@@ -178,6 +215,8 @@ export const planDocSchema = z.object({
   default: z.boolean(),
   isAddon: z.boolean(),
   price: z.object({ amount: baseUnits, periodHours: z.number().int().positive() }).nullable(),
+  autopay: z.object({ cap: baseUnits, periodHours: z.number().int().positive() }).nullable().default(null),
+  trialHours: z.number().int().positive().nullable().default(null),
   items: z.array(planItemDocSchema),
 });
 
@@ -195,6 +234,21 @@ export const modelDocSchema = z.object({
   features: z.object({ input: id, output: id, cachedInput: id.optional() }),
 });
 
+/** Codes are stored in capitals; `normalizeCode` turns what a customer typed into one. */
+export const discountDocSchema = z.object({
+  code: z.string().regex(/^[A-Z0-9][A-Z0-9_-]{1,39}$/, "a code is 2 to 40 letters, digits, - or _"),
+  /** A decimal percentage, above 0 and at most 100. */
+  percentOff: decimal.nullable().default(null),
+  amountOff: baseUnits.nullable().default(null),
+  periods: z.union([z.literal("forever"), z.number().int().positive()]),
+  /** Null: every plan with a base price. */
+  plans: z.array(id).min(1).nullable().default(null),
+  maxRedemptions: z.number().int().positive().nullable().default(null),
+  expiresAt: z.iso.datetime().nullable().default(null),
+});
+
+export const normalizeCode = (code: string): string => code.trim().toUpperCase();
+
 const solanaAddress = z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/, "a base58 Solana address");
 
 export const configDocSchema = z.object({
@@ -205,6 +259,7 @@ export const configDocSchema = z.object({
   topUps: z.array(topUpDocSchema).default([]),
   payPerUse: z.array(payPerUseDocSchema).default([]),
   models: z.array(modelDocSchema).default([]),
+  discounts: z.array(discountDocSchema).default([]),
 });
 
 export type FeatureDoc = z.infer<typeof featureDocSchema>;
@@ -213,6 +268,7 @@ export type PlanDoc = z.infer<typeof planDocSchema>;
 export type TopUpDoc = z.infer<typeof topUpDocSchema>;
 export type PayPerUseDoc = z.infer<typeof payPerUseDocSchema>;
 export type ModelDoc = z.infer<typeof modelDocSchema>;
+export type DiscountDoc = z.infer<typeof discountDocSchema>;
 export type ConfigDoc = z.infer<typeof configDocSchema>;
 
 export class ConfigError extends Error {
@@ -241,6 +297,15 @@ export function toDocument(input: ConfigInput): ConfigDoc {
     mint: input.mint ?? "USDC",
     payPerUse: (input.payPerUse ?? []).map((p) => ({ feature: p.feature, price: p.price.toString(), per: formatQty(qty(p.per ?? 1)) })),
     models: models?.models ?? [],
+    discounts: (input.discounts ?? []).map((d) => ({
+      code: normalizeCode(d.code),
+      percentOff: d.percentOff === undefined ? null : (attempt(`discount ${d.code} percentOff`, () => formatQty(qty(d.percentOff!))) ?? null),
+      amountOff: d.amountOff?.toString() ?? null,
+      periods: d.periods,
+      plans: d.plans ?? null,
+      maxRedemptions: d.maxRedemptions ?? null,
+      expiresAt: d.expiresAt === undefined ? null : (attempt(`discount ${d.code} expiresAt`, () => new Date(d.expiresAt!).toISOString()) ?? null),
+    })),
     payTo: input.payTo ?? null,
     topUps: (input.topUps ?? []).map((t) => ({
       feature: t.feature,
@@ -277,7 +342,14 @@ export function toDocument(input: ConfigInput): ConfigDoc {
             periodHours: attempt(`plan ${p.id} period`, () => parseHours(p.price!.period)) ?? 0,
           }
         : null,
-      items: p.items.map((i) => ({
+      autopay: p.autopay
+        ? {
+            cap: p.autopay.cap.toString(),
+            periodHours: attempt(`plan ${p.id} autopay period`, () => parseHours(p.autopay!.period)) ?? 0,
+          }
+        : null,
+      trialHours: p.trial === undefined ? null : (attempt(`plan ${p.id} trial`, () => parseHours(p.trial!)) ?? null),
+      items: (p.items ?? []).map((i) => ({
         feature: i.feature,
         included: i.included === undefined ? null : formatQty(qty(i.included)),
         reset:
@@ -396,7 +468,8 @@ export function validateDocument(raw: unknown): ConfigDoc {
     if (versions.has(key)) issues.push(`${where} is declared twice`);
     versions.add(key);
 
-    const paid = p.price !== null;
+    // Both kinds are signed on-chain and have a billing period.
+    const paid = p.price !== null || p.autopay !== null;
     const hasOverage = p.items.some((i) => i.overage !== null);
     if (p.default) {
       defaults++;
@@ -405,6 +478,18 @@ export function validateDocument(raw: unknown): ConfigDoc {
     }
     if (hasOverage && !paid) {
       issues.push(`${where} has overage, so it needs a price with a period (the amount may be 0)`);
+    }
+
+    if (p.autopay) {
+      if (p.price) issues.push(`${where} has both a price and autopay; an autopay plan has no price of its own`);
+      if (BigInt(p.autopay.cap) === 0n) issues.push(`${where}: the autopay cap must be greater than 0`);
+      if (hasOverage || p.items.some((i) => i.autoTopUp)) {
+        issues.push(`${where} is an autopay plan, so its cap is for POST /v1/charges only; remove overage and automatic top-ups`);
+      }
+    }
+    if (p.trialHours !== null) {
+      if (!p.price || BigInt(p.price.amount) === 0n) issues.push(`${where} has a trial, so it needs a price above 0`);
+      else if (p.trialHours >= p.price.periodHours) issues.push(`${where}: the trial (${p.trialHours}h) must be shorter than the period (${p.price.periodHours}h)`);
     }
 
     const seen = new Set<string>();
@@ -464,6 +549,21 @@ export function validateDocument(raw: unknown): ConfigDoc {
     if (qty(p.per) <= 0n) issues.push(`${pw}: "per" must be positive`);
   }
 
+  const codes = new Set<string>();
+  for (const d of doc.discounts) {
+    const dw = `discount ${d.code}`;
+    if (codes.has(d.code)) issues.push(`${dw} is declared twice`);
+    codes.add(d.code);
+    if ((d.percentOff === null) === (d.amountOff === null)) issues.push(`${dw}: give percentOff or amountOff, one of them`);
+    if (d.percentOff !== null && (qty(d.percentOff) <= 0n || qty(d.percentOff) > qty(100))) issues.push(`${dw}: percentOff must be above 0 and at most 100`);
+    if (d.amountOff !== null && BigInt(d.amountOff) === 0n) issues.push(`${dw}: amountOff must be greater than 0`);
+    for (const planId of d.plans ?? []) {
+      const versions = doc.plans.filter((p) => p.id === planId);
+      if (!versions.length) issues.push(`${dw}: unknown plan ${planId}`);
+      else if (versions.every((p) => !p.price || BigInt(p.price.amount) === 0n)) issues.push(`${dw}: plan ${planId} has no base price to discount`);
+    }
+  }
+
   const modelIds = new Set<string>();
   for (const m of doc.models) {
     const mw = `model ${m.id}`;
@@ -487,10 +587,12 @@ export function validateDocument(raw: unknown): ConfigDoc {
 /**
  * The on-chain Subscription Plan for a paid plan version (decision D3): its
  * amount is the most the version can ever charge in a period, the base price
- * plus every overage cap plus the most automatic top-ups can cost. Free plans
- * need nothing on-chain.
+ * plus every overage cap plus the most automatic top-ups can cost, or an
+ * autopay plan's cap. Discounts and trials do not lower it. Free plans need
+ * nothing on-chain.
  */
 export function onchainTerms(p: PlanDoc): { amount: bigint; periodHours: number } | null {
+  if (p.autopay) return { amount: BigInt(p.autopay.cap), periodHours: p.autopay.periodHours };
   if (!p.price) return null;
   const caps = p.items.reduce(
     (sum, i) =>

@@ -19,7 +19,7 @@
  * Settings: NUMMO_RATE_LIMIT=off disables all of it. NUMMO_RATE_LIMIT_API sets
  * the per-key rate in requests per second (burst is twice that).
  * NUMMO_CLIENT_IP_HEADER names the header carrying the client's address,
- * x-real-ip by default (Railway's edge sets it). Set it to an empty string when
+ * x-real-ip by default (set by Railway's edge, nginx and others). Set it to an empty string when
  * the API faces the internet with no proxy, so the socket address is used:
  * any client can forge the header otherwise.
  */

@@ -42,3 +42,20 @@ export function pgStore(db: Db) {
   };
   return Store.cloudflare(adapter as Adapter & { update: NonNullable<Adapter["update"]> });
 }
+
+/** pay-kit forgets a pending settlement in the end too; a transaction expires long before this. */
+const PENDING_TTL_MS = 60 * 60_000;
+
+/**
+ * pay-kit's record of x402 payments sent but not yet confirmed, shared by every
+ * API instance. Its default is per process, so a retry that lands on another
+ * instance would verify and send the payment again.
+ */
+export function pgPendingStore(db: Db) {
+  const at = (key: string) => `x402-pending:${key}`;
+  return {
+    get: async (key: string) => (await kv.getLive(db, at(key))) ?? undefined,
+    set: (key: string, value: string) => kv.put(db, at(key), value, new Date(Date.now() + PENDING_TTL_MS)),
+    delete: (key: string) => kv.delete(db, at(key)),
+  };
+}

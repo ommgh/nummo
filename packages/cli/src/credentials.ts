@@ -8,7 +8,12 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export type Credentials = { apiUrl: string; secretKey: string };
+export type Credentials = {
+  apiUrl: string;
+  secretKey: string;
+  /** From `nummo init --agent`: takes over the organization even without the key (/auth.md). */
+  claimToken?: string;
+};
 
 export function credentialsPath(env: NodeJS.ProcessEnv = process.env): string {
   const base = env.XDG_CONFIG_HOME || (process.platform === "win32" ? (env.APPDATA ?? join(homedir(), "AppData", "Roaming")) : join(homedir(), ".config"));
@@ -19,7 +24,7 @@ export function readCredentials(path = credentialsPath()): Credentials | null {
   if (!existsSync(path)) return null;
   try {
     const c = JSON.parse(readFileSync(path, "utf8")) as Partial<Credentials>;
-    return c.secretKey && c.apiUrl ? { apiUrl: c.apiUrl, secretKey: c.secretKey } : null;
+    return c.secretKey && c.apiUrl ? { apiUrl: c.apiUrl, secretKey: c.secretKey, ...(c.claimToken ? { claimToken: c.claimToken } : {}) } : null;
   } catch {
     return null;
   }

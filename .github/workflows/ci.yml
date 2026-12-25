@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run before it. Runs on master always finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Typecheck, run: pnpm typecheck }
+          - { name: Web typecheck, run: pnpm --filter @usenummo/web typecheck }
+          - { name: Unit tests, run: pnpm test:unit }
+          - { name: Web build, run: pnpm build:web }
+          - { name: Package build, run: pnpm build:packages }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: ${{ matrix.run }}
+
+  db:
+    name: Database tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: nummo
+          POSTGRES_PASSWORD: nummo
+          POSTGRES_DB: nummo
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U nummo -d nummo"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://nummo:nummo@localhost:5434/nummo_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:db
+
+  # The commands docs/guide/deploy.md gives, with no puller key: nothing reaches Solana.
+  docker:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write the two required settings
+        run: |
+          {
+            cat .env.example
+            echo "NUMMO_PUBLIC_URL=http://localhost:8787"
+            echo "BETTER_AUTH_SECRET=$(openssl rand -base64 32)"
+          } > .env
+      - name: Build and start
+        run: docker compose --profile app up --build --detach --wait --wait-timeout 180
+      - name: Check /health/deep
+        run: curl --fail --silent --show-error --retry 5 --retry-all-errors http://localhost:8787/health/deep
+      - name: Check that the worker is still running
+        run: test "$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$(docker compose --profile app ps --quiet worker)")" = "true 0"
+      - name: Logs
+        if: failure()
+        run: docker compose --profile app logs --no-color

@@ -9,9 +9,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useApi } from "@/hooks/use-api";
 import { api } from "@/lib/api";
-import type { Customer, UsageEvent } from "@/lib/types";
-import { dateTime, num, paymentKind, usdc } from "@/lib/format";
+import type { Customer, Subscription, UsageEvent } from "@/lib/types";
+import { date, dateTime, num, paymentKind, usdc } from "@/lib/format";
 import { AddressLink, EmptyNote, ErrorNote, LoadingRows, PageHeader, Panel, StatusBadge, TxLink } from "@/dashboard/ui";
+import { AutopayPanel } from "@/components/autopay";
+import { SpendKeys } from "@/components/spend-keys";
 import { useSession } from "@/dashboard/session";
 
 export function CustomerPage() {
@@ -52,7 +54,7 @@ export function CustomerPage() {
       ) : !c ? (
         <LoadingRows rows={8} />
       ) : (
-        <div className="grid gap-6">
+        <div className="grid grid-cols-1 gap-6">
           <Panel description="Plans this customer is on, and where each one stands." title="Subscriptions">
             {c.subscriptions.length === 0 ? (
               <EmptyNote title="No subscriptions">attach() a plan to this customer to start one.</EmptyNote>
@@ -77,14 +79,16 @@ export function CustomerPage() {
                           {s.planName} <span className="text-muted-foreground text-xs">v{s.version}</span>
                         </TableCell>
                         <TableCell>
-                          <StatusBadge status={s.status} />
+                          <StatusBadge status={s.status === "active" && s.trial?.running ? "trial" : s.status} />
                         </TableCell>
-                        <TableCell className="text-right tabular-nums">{s.price ? `${usdc(s.price.amount)} / ${s.price.period}` : "free"}</TableCell>
+                        <TableCell className="text-right tabular-nums">{s.autopay ? "autopay" : s.price ? `${usdc(s.price.amount)} / ${s.price.period}` : "free"}</TableCell>
                         <TableCell className="text-right tabular-nums">{s.ceiling ? usdc(s.ceiling) : ""}</TableCell>
                         <TableCell className="text-muted-foreground">{dateTime(s.cancelAt ?? s.currentPeriodEnd)}</TableCell>
                         <TableCell>{s.wallet ? <AddressLink address={s.wallet} /> : ""}</TableCell>
-                        <TableCell className="max-w-64 whitespace-normal pe-5 text-muted-foreground text-xs">
-                          {s.replacedBy ? "replaced by a plan change" : s.scheduledChange ? `moves to ${s.scheduledChange.name} on ${dateTime(s.scheduledChange.effectiveAt)}` : (s.endedReason ?? "")}
+                        <TableCell className="min-w-56 max-w-72 whitespace-normal pe-5 text-muted-foreground text-xs">
+                          {notes(s).map((n) => (
+                            <p key={n}>{n}</p>
+                          ))}
                         </TableCell>
                       </TableRow>
                     ))}
@@ -94,7 +98,7 @@ export function CustomerPage() {
             )}
           </Panel>
 
-          <div className="grid gap-6 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <Panel actions={<GrantDialog customerId={id} onDone={reload} />} description="Credits and metered allowances left this period." title="Balances">
               {c.balances.length === 0 ? (
                 <EmptyNote icon={<WalletIcon />} title="No balances" />
@@ -143,6 +147,10 @@ export function CustomerPage() {
             </Panel>
           </div>
 
+          {c.subscriptions.some((s) => s.autopay) && <AutopayPanel customerId={id} key={`${env}:${id}`} />}
+
+          <SpendKeys customerId={id} />
+
           <Panel description="Every charge, with the transactions that paid it." title="Invoices">
             {c.invoices.length === 0 ? (
               <EmptyNote icon={<ReceiptIcon />} title="No invoices" />
@@ -189,6 +197,17 @@ export function CustomerPage() {
       )}
     </>
   );
+}
+
+/** What the other columns of a subscription do not say. */
+function notes(s: Subscription) {
+  const { trial, discount } = s;
+  return [
+    trial?.running && `trial until ${dateTime(trial.endsAt)}, then ${usdc(trial.firstCharge ?? "0")} USDC for the rest of the period`,
+    trial && !trial.running && (trial.firstCharge === null ? "cancelled in its trial: never charged" : !trial.converted && !s.endedReason && "trial over, first charge due"),
+    discount && `${discount.label}${discount.endsAt === null ? " for good" : discount.periodsLeft === 0 ? " (used up)" : ` until ${date(discount.endsAt)}`}`,
+    s.replacedBy ? "replaced by a plan change" : s.scheduledChange ? `moves to ${s.scheduledChange.name} on ${dateTime(s.scheduledChange.effectiveAt)}` : s.endedReason?.replace(/_/g, " "),
+  ].filter((n): n is string => !!n);
 }
 
 function GrantDialog({ customerId, onDone }: { customerId: string; onDone: () => void }) {

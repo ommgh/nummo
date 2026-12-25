@@ -80,7 +80,7 @@ These are the reasons to use this instead of Autumn plus Stripe, and they belong
 
 ## Landscape
 
-Checked on 2026-11-16. Sources are in [sources.md](sources.md).
+Checked on 2026-11-16 and again on 2026-12-25. Sources are in [sources.md](sources.md).
 
 | Product | What it does | Why it is not this product |
 | --- | --- | --- |
@@ -89,14 +89,18 @@ Checked on 2026-11-16. Sources are in [sources.md](sources.md).
 | [Tributary](https://github.com/tributary-so/tributary) | Its own Solana program with subscription, milestone and pay-as-you-go policies, plus SDK and checkout. MIT. | A payment protocol with its own program, not a billing ledger. The closest neighbour; worth watching. |
 | Sphere Pay | Solana subscriptions from a dashboard and API. Closed source. | Subscriptions only, as far as public material shows. |
 | Stripe stablecoin subscriptions | Stablecoin payments inside Stripe Billing at 1.5%, including Solana. | Custodial, settles to fiat, and merchant availability is limited to a set of countries that does not include India. |
-| Autumn, Polar, Lago | The same billing layer on card rails. | No stablecoin rail. Polar advertises "bring your own PSP", so they could add one. See risks. |
+| [Lago](https://getlago.com/docs/guide/ai-agents/x402) | Open-source billing. Since December 2026 it sells prepaid USDC credits to agents over x402, on Base and Solana, metered against plans. | The x402 part is a premium feature, and it is push-only: its docs say there is no automatic collection or retry. |
+| [Mesub](https://mesub.io) | Checkout, renewals, retries, access checks and an MCP server on the same Subscriptions program. 20 USDC a month. | The closest neighbour. We found no metering, credits or overage in its pages. |
+| Autumn, Polar | The same billing layer on card rails. | No stablecoin rail found. Polar advertises "bring your own PSP", so it could add one. See risks. |
+| [Creem](https://www.creem.io/) | Merchant of record on cards, with credit wallets and an agent marketplace. See [research/creem.md](research/creem.md). | Custodial, card checkout only, and no x402 or MPP. It pays sellers out in stablecoins. |
 | ZeroClick | Storefront for selling to agents with five billing modes. | Settles on Base and Tempo, plus cards. |
 
-I found no product that ships credits, entitlements and metered overage on Solana rails. That is a statement about my search, and a new entrant could appear at any time.
+We found no open-source product that combines included usage with automatic overage collection, capped on-chain, on Solana. The wider claim made in November (that nobody ships credits and metering on Solana rails) stopped being true when Lago added x402.
 
 ## Honest positioning
 
-- Real volume on agent payment protocols is small today. One analyst estimates about 0.9M USD a month across x402 and MPP after removing wash activity.
+- Real volume on agent payment protocols is small. x402 moved about 1.7M USD in the 30 days to 25 December 2026 (about 17% of it on Solana, most of that one seller), and MPP far less.
+- Few merchants use Solana's Subscriptions program yet: about 27 have ever pulled a dollar or more, and two of them (Helius and Solana Tracker) hold about 94% of the paying wallets.
 - Most AI startups' customers still pay by card.
 - The moat is thin: an incumbent can add a stablecoin processor.
 

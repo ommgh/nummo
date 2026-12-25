@@ -13,6 +13,15 @@ export type Outcome =
   | { state: "expired" }
   | { state: "pending" };
 
+/**
+ * Blocks to wait past a transaction's last valid height, on top of using the
+ * finalized height. An RPC provider answers from many nodes, so the height can
+ * come from one that is ahead and the status from one that is behind; declaring
+ * expiry on that evidence would send a second pull while the first one landed.
+ * 32 blocks is about 13 seconds.
+ */
+export const EXPIRY_MARGIN_BLOCKS = 32n;
+
 export async function outcomeOf(chain: Chain, signature: string, lastValidBlockHeight: bigint): Promise<Outcome> {
   const [st] = await chain.getStatuses([signature]);
   switch (st?.state) {
@@ -25,9 +34,9 @@ export async function outcomeOf(chain: Chain, signature: string, lastValidBlockH
     case "pending":
       return { state: "pending" };
     default: {
-      // Not found. Only once the blockhash has expired is it certain never to land.
-      const height = await chain.getBlockHeight();
-      if (height <= lastValidBlockHeight) return { state: "pending" };
+      // Not found. Only once the blockhash has expired, on every node, is it certain never to land.
+      const height = await chain.getFinalizedBlockHeight();
+      if (height <= lastValidBlockHeight + EXPIRY_MARGIN_BLOCKS) return { state: "pending" };
       // Check once more: it may have landed between the two calls.
       const [again] = await chain.getStatuses([signature]);
       if (again?.state === "confirmed" || again?.state === "finalized") return { state: "confirmed", finalized: again.state === "finalized" };
@@ -37,11 +46,11 @@ export async function outcomeOf(chain: Chain, signature: string, lastValidBlockH
   }
 }
 
-/** Poll until the outcome is known or `waitMs` passes. */
+/** Poll until the outcome is known or `waitMs` passes. An RPC error leaves it pending: the transaction was sent, and the worker will find out. */
 export async function waitForOutcome(chain: Chain, signature: string, lastValidBlockHeight: bigint, waitMs: number, pollMs: number): Promise<Outcome> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const o = await outcomeOf(chain, signature, lastValidBlockHeight);
+    const o = await outcomeOf(chain, signature, lastValidBlockHeight).catch((): Outcome => ({ state: "pending" }));
     if (o.state !== "pending" || Date.now() >= deadline) return o;
     await new Promise((r) => setTimeout(r, pollMs));
   }

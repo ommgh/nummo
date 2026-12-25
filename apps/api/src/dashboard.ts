@@ -13,22 +13,29 @@
  */
 
 import { Hono, type Context } from "hono";
+import { z } from "zod";
 import {
   createApiKey,
+  createSpendKey,
+  customerExists,
   type Db,
   ensureOrg,
   type Env,
+  getConfig,
   getCustomer,
   grantBalance,
   getOrganization,
   listApiKeys,
+  listCharges,
   listCustomers,
   listEvents,
   listPayments,
+  listSpendKeys,
   memberRole,
   NummoError,
   overview,
   revokeApiKey,
+  revokeSpendKey,
   type Scope,
   usageDaily,
   webhookStatus,
@@ -36,18 +43,36 @@ import {
 import {
   type Chains,
   createPortalSession,
+  deleteWebhookEndpoint,
+  getAutopayStatus,
+  getWebhookEndpoint,
   listPlanVersions,
+  listWebhookDeliveries,
   registerPublishedPlan,
+  resendWebhook,
+  setWebhookEndpoint,
   type SettlementSettings,
   waitForOutcome,
 } from "@usenummo/settlement";
 import { ActivationRejected } from "@usenummo/solana";
+import type { AgentPayments } from "@usenummo/agents";
 import type { Auth } from "./auth.ts";
+import { agentReport, setupState, subscriptionTerms } from "./dashboard-reports.ts";
+import { listQueries, readQuery } from "./queries.ts";
+import { schemas } from "./schemas.ts";
 
 type Session = Scope & { org: string; role: string; user: { id: string; name: string; email: string; image: string | null } };
 type Vars = { Variables: { session: Session } };
 
-export function dashboardApi(db: Db, chains: Chains, settings: SettlementSettings, auth: Auth) {
+/** The customer is in the path. */
+const spendKeyBody = schemas.key.omit({ customerId: true });
+const deliveryQuery = z.object({
+  status: z.preprocess((v) => v || undefined, z.enum(["pending", "retrying", "delivered", "dead"]).optional()),
+  cursor: z.string().max(32).optional(),
+  limit: listQueries.keys.shape.limit,
+});
+
+export function dashboardApi(db: Db, chains: Chains, settings: SettlementSettings, auth: Auth, agents: AgentPayments) {
   const app = new Hono<Vars>();
 
   app.onError((err, c) => {
@@ -71,6 +96,13 @@ export function dashboardApi(db: Db, chains: Chains, settings: SettlementSetting
     } catch {
       throw new NummoError("invalid_request", "the body is not valid JSON");
     }
+  };
+
+  /** A body checked against its schema. */
+  const parsed = async <T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> => {
+    const r = schema.safeParse(await json(c));
+    if (r.success) return r.data;
+    throw new NummoError("invalid_request", r.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "));
   };
 
   // ---------------------------------------------------------------- session
@@ -124,6 +156,11 @@ export function dashboardApi(db: Db, chains: Chains, settings: SettlementSetting
   });
 
   const canManage = (c: Context<Vars>) => ["owner", "admin"].includes(c.get("session").role);
+  const requireManager = (c: Context<Vars>, what: string) => {
+    if (!canManage(c)) throw new NummoError("forbidden", `only owners and admins can ${what}`);
+  };
+  /** For answers that hold a secret. */
+  const noStore = (c: Context) => c.header("Cache-Control", "no-store");
 
   const scopeOf = (c: Context<Vars>): Scope => ({ orgId: c.get("session").orgId, env: c.get("session").env });
   const chainOf = (c: Context<Vars>) => chains[c.get("session").env];
@@ -132,10 +169,10 @@ export function dashboardApi(db: Db, chains: Chains, settings: SettlementSetting
 
   app.get("/overview", async (c) => {
     const scope = scopeOf(c);
-    const [o, w, u] = await Promise.all([overview(db, scope), webhookStatus(db, scope), usageDaily(db, scope)]);
+    const [o, w, u, setup] = await Promise.all([overview(db, scope), webhookStatus(db, scope), usageDaily(db, scope), setupState(db, scope)]);
     // Activity: the latest events the merchant's webhook endpoint receives (or would).
     const activity = w.events.slice(0, 8).map((e) => ({ type: e.type, createdAt: e.createdAt, state: e.state, payload: e.payload }));
-    return c.json({ ...o, activity, usageDaily: u });
+    return c.json({ ...o, activity, usageDaily: u, setup });
   });
 
   app.get("/customers", async (c) => {
@@ -148,8 +185,17 @@ export function dashboardApi(db: Db, chains: Chains, settings: SettlementSetting
   app.get("/customers/:id", async (c) => {
     const scope = scopeOf(c);
     const id = c.req.param("id");
-    const [customer, events] = await Promise.all([getCustomer(db, scope, id), listEvents(db, scope, { customerId: id, limit: 50 })]);
-    return c.json({ customer, events });
+    const [customer, events, terms] = await Promise.all([getCustomer(db, scope, id), listEvents(db, scope, { customerId: id, limit: 50 }), subscriptionTerms(db, scope, id)]);
+    const subscriptions = customer.subscriptions.map((s) => ({ ...s, ...(terms.find((t) => t.id === s.id) ?? { autopay: false, trial: null, discount: null }) }));
+    return c.json({ customer: { ...customer, subscriptions }, events });
+  });
+
+  // On its own, because it asks the chain for the wallet's balance.
+  app.get("/customers/:id/autopay", async (c) => c.json(await getAutopayStatus(db, chains, scopeOf(c), c.req.param("id"))));
+
+  app.get("/customers/:id/charges", async (c) => {
+    const { cursor, limit = 10 } = readQuery(c.req.query(), listQueries.charges);
+    return c.json(await listCharges(db, scopeOf(c), { customerId: c.req.param("id"), cursor, limit }));
   });
 
   app.post("/customers/:id/portal", async (c) => {
@@ -174,14 +220,83 @@ export function dashboardApi(db: Db, chains: Chains, settings: SettlementSetting
     return c.json({ features: o.usage, daily, events });
   });
 
-  app.get("/webhooks", async (c) => c.json(await webhookStatus(db, scopeOf(c))));
+  app.get("/agents", async (c) => c.json(await agentReport(db, scopeOf(c))));
+
+  app.post("/agents/reconcile", async (c) => {
+    requireManager(c, "check payments");
+    return c.json(await agents.reconcile(scopeOf(c)));
+  });
+
+  // ---------------------------------------------------------------- webhooks
+
+  // The secret is left out here: it is asked for on its own, and only managers get it.
+  app.get("/webhooks", async (c) => {
+    const e = await getWebhookEndpoint(db, scopeOf(c));
+    return c.json({ endpoint: e ? { url: e.url, createdAt: e.createdAt } : null });
+  });
+
+  app.put("/webhooks", async (c) => {
+    requireManager(c, "change the webhook endpoint");
+    const { url } = await parsed(c, schemas.webhook);
+    const e = await setWebhookEndpoint(db, scopeOf(c), url);
+    noStore(c);
+    return c.json({ url: e.url, secret: e.secret });
+  });
+
+  app.delete("/webhooks", async (c) => {
+    requireManager(c, "change the webhook endpoint");
+    await deleteWebhookEndpoint(db, scopeOf(c));
+    return c.json({ endpoint: null });
+  });
+
+  app.get("/webhooks/secret", async (c) => {
+    requireManager(c, "see the webhook secret");
+    const e = await getWebhookEndpoint(db, scopeOf(c));
+    if (!e) throw new NummoError("not_found", "no webhook endpoint is set");
+    noStore(c);
+    return c.json({ secret: e.secret });
+  });
+
+  app.get("/webhooks/deliveries", async (c) => c.json(await listWebhookDeliveries(db, scopeOf(c), readQuery(c.req.query(), deliveryQuery))));
+
+  app.post("/webhooks/deliveries/:id/resend", async (c) => {
+    requireManager(c, "resend webhooks");
+    return c.json(await resendWebhook(db, scopeOf(c), c.req.param("id")));
+  });
+
+  // ---------------------------------------------------------------- spend keys
+
+  app.get("/spend-keys", async (c) => c.json({ keys: await listSpendKeys(db, scopeOf(c), readQuery(c.req.query(), listQueries.keys)) }));
+
+  // Features a key can be limited to: the ones usage is counted for, and the credit systems they draw from.
+  app.get("/features", async (c) => {
+    const { features } = await getConfig(db, scopeOf(c));
+    return c.json({ features: features.filter((f) => f.type !== "boolean").map((f) => ({ id: f.id, name: f.name ?? null, type: f.type })) });
+  });
+
+  app.post("/customers/:id/spend-keys", async (c) => {
+    requireManager(c, "create spend keys");
+    const scope = scopeOf(c);
+    const customerId = c.req.param("id");
+    const b = await parsed(c, spendKeyBody);
+    // createSpendKey would add a customer it does not know; here that can only be a mistake.
+    if (!(await customerExists(db, scope, customerId))) throw new NummoError("customer_not_found", `customer ${customerId} not found`);
+    const key = await createSpendKey(db, scope, { ...b, customerId, expiresAt: b.expiresAt ? new Date(b.expiresAt) : null });
+    noStore(c);
+    return c.json(key, 201);
+  });
+
+  app.post("/spend-keys/:id/revoke", async (c) => {
+    requireManager(c, "revoke spend keys");
+    return c.json(await revokeSpendKey(db, scopeOf(c), c.req.param("id")));
+  });
 
   // ---------------------------------------------------------------- API keys
 
   app.get("/keys", async (c) => c.json({ keys: await listApiKeys(db, c.get("session").orgId) }));
 
   app.post("/keys", async (c) => {
-    if (!canManage(c)) throw new NummoError("forbidden", "only owners and admins can create keys");
+    requireManager(c, "create keys");
     const b = await json<{ env?: string }>(c);
     if (b.env !== "test" && b.env !== "live") throw new NummoError("invalid_request", "env must be test or live");
     const k = await createApiKey(db, c.get("session").orgId, b.env);
@@ -189,7 +304,7 @@ export function dashboardApi(db: Db, chains: Chains, settings: SettlementSetting
   });
 
   app.post("/keys/:id/revoke", async (c) => {
-    if (!canManage(c)) throw new NummoError("forbidden", "only owners and admins can revoke keys");
+    requireManager(c, "revoke keys");
     if (!(await revokeApiKey(db, c.get("session").orgId, c.req.param("id")))) throw new NummoError("not_found", "no active key by that id");
     return c.json({ ok: true });
   });

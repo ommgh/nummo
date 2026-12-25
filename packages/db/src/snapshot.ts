@@ -30,6 +30,26 @@ export const LIVE_STATUSES = ["active", "past_due", "canceling"] as const;
  */
 export const clock = { now: (): Date => new Date() };
 
+/**
+ * A subscription that is about to end can only be charged until it does, so new
+ * overage stops this long before. That leaves the worker several passes to
+ * collect what is already owed; without it, usage in the last seconds would be
+ * recorded and never paid.
+ */
+export const FINAL_COLLECTION_MS = 60_000;
+
+/** When a live subscription stops for good, if that is known: a cancellation, or a scheduled downgrade. */
+export function endsAt(sub: { cancelAt: Date | null; scheduledAt: Date | null }): Date | null {
+  if (sub.cancelAt && sub.scheduledAt) return sub.cancelAt < sub.scheduledAt ? sub.cancelAt : sub.scheduledAt;
+  return sub.cancelAt ?? sub.scheduledAt;
+}
+
+/** Whether a subscription is in its last moments (see FINAL_COLLECTION_MS). */
+export function inFinalCollection(sub: { cancelAt: Date | null; scheduledAt: Date | null }, now: Date): boolean {
+  const end = endsAt(sub);
+  return end !== null && now.getTime() >= end.getTime() - FINAL_COLLECTION_MS;
+}
+
 export type AccrualRow = typeof accruals.$inferSelect;
 
 export type CustomerCtx = {
@@ -192,7 +212,9 @@ export async function loadSnapshot(tx: Tx, scope: Scope, customerId: string, now
   const autoTopUps: AutoTopUp[] = [];
   for (const { sub, pv } of subRows) {
     for (const it of itemRows.filter((i) => i.planVersionId === pv.id)) {
-      if (it.autoTopUpPrice !== null && pv.periodHours !== null && sub.wallet !== null) {
+      // Nothing is pulled during a trial, so nothing is refilled either.
+      const trial = sub.trialEndsAt !== null && now < sub.trialEndsAt;
+      if (it.autoTopUpPrice !== null && pv.periodHours !== null && sub.wallet !== null && !trial) {
         autoTopUps.push({
           subscriptionId: sub.id,
           status: sub.status,
@@ -251,10 +273,11 @@ export async function loadSnapshot(tx: Tx, scope: Scope, customerId: string, now
     grants: grantRows.map(rowToGrant),
     items,
     overageUsed: new Map([...current].map(([k, a]) => [k, qty(a.billableUnits) + qty(a.heldUnits)])),
-    // Rule 6: no new overage while a payment is failing, or after a pull was cut to the on-chain ceiling.
+    // Rule 6: no new overage while a payment is failing, after a pull was cut to the on-chain ceiling,
+    // or when the subscription ends too soon to collect it.
     overageBlocked: new Set(
       subRows
-        .filter((r) => r.sub.status === "past_due" || (r.sub.overageBlockedUntil !== null && r.sub.overageBlockedUntil > now))
+        .filter((r) => r.sub.status === "past_due" || (r.sub.overageBlockedUntil !== null && r.sub.overageBlockedUntil > now) || inFinalCollection(r.sub, now))
         .map((r) => r.sub.id),
     ),
   };
